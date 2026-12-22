@@ -32,6 +32,7 @@ impl Drop for Lease {
         let mut state = self.scheduler.state.lock().unwrap();
         state.busy -= 1;
         state.last = Instant::now();
+        state.warm_after = Some(state.last + self.scheduler.restore_delay());
         state.grace = true;
         self.scheduler.notify.notify_one()
     }
@@ -48,6 +49,8 @@ struct State {
     current: Option<String>,
     context: Option<u64>,
     parked: Option<String>,
+    parked_context: Option<u64>,
+    warm_after: Option<Instant>,
     sleep: bool,
     admin: Option<(Admin, oneshot::Sender<Answer<Value>>)>,
 }
@@ -65,6 +68,8 @@ impl State {
             current: None,
             context: None,
             parked: None,
+            parked_context: None,
+            warm_after: Some(Instant::now()),
             sleep: false,
             admin: None,
         }
@@ -73,6 +78,7 @@ impl State {
     fn snapshot(&mut self, pool: &Pool) {
         self.current = pool.engine.as_ref().map(|e| e.name.clone());
         self.parked = pool.parked.as_ref().map(|e| e.name.clone());
+        self.parked_context = pool.parked.as_ref().map(|e| e.context);
         self.context = pool.engine.as_ref().map(|e| e.context);
         self.sleep = pool.engine.as_ref().is_some_and(|e| e.can_sleep);
     }
@@ -122,6 +128,7 @@ enum Step {
     Wait(Duration),
     Dispatch(Job),
     Switch(String, bool),
+    Warm(String),
     Manual(Admin, oneshot::Sender<Answer<Value>>),
     Idle,
     Trim,
@@ -146,10 +153,20 @@ impl Scheduler {
             state: Mutex::new(State::new()),
         })
     }
+    fn restore_delay(&self) -> Duration {
+        if self.config.idle.is_zero() {
+            Duration::from_secs(60)
+        } else {
+            self.config.idle.min(Duration::from_secs(60))
+        }
+    }
     pub fn status(&self) -> Value {
         let s = self.state.lock().unwrap();
         json!({
              "model": s.current, "context": s.context, "parked": s.parked,
+             "parkedContext": s.parked_context, "warmModels": self.config.warm,
+             "warmingEnabled": self.config.warm.is_some() && s.warm_after.is_some(),
+             "restoreSeconds": self.restore_delay().as_secs(),
              "canSleep": s.sleep, "ready": s.current.is_some() && !s.switching,
              "busy": s.busy, "queued": s.queue.len(), "switching": s.switching,
              "idleSeconds": self.config.idle.as_secs(), "profiles": self.profiles
@@ -220,6 +237,21 @@ impl Scheduler {
         }
         if s.queue.is_empty() {
             s.clear_wait();
+            if self.config.warm.is_some() {
+                if s.busy == 0
+                    && let Some(deadline) = s.warm_after
+                {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        return Step::Wait(wait.min(left));
+                    }
+                    if let Some(target) = pool.warm_target(&self.config) {
+                        s.switching = true;
+                        return Step::Warm(target.into());
+                    }
+                }
+                return Step::Wait(wait);
+            }
             if s.busy == 0 && pool.engine.is_some() && !self.config.idle.is_zero() {
                 let left = self.config.idle.saturating_sub(s.last.elapsed());
                 if left.is_zero() {
@@ -237,6 +269,14 @@ impl Scheduler {
             .engine
             .as_ref()
             .is_some_and(|e| e.context >= self.config.profiles[&e.name].full.context);
+        if s.busy == 0
+            && pool.parked.as_ref().is_some_and(|p| {
+                p.name == s.queue[0].name
+                    && (!s.queue[0].full || p.context >= self.config.profiles[&p.name].full.context)
+            })
+        {
+            s.grace = false;
+        }
         let i = match s.choose(Instant::now(), full) {
             Ok(i) => i,
             Err(d) => return Step::Wait(wait.min(d)),
@@ -305,7 +345,18 @@ impl Scheduler {
                     let failed = pool.ensure(&self.config, &name, full).await.is_err();
                     self.complete(&pool, failed.then_some(name.as_str()));
                 }
+                Step::Warm(name) => {
+                    eprintln!("Warming {name} while idle");
+                    if let Err(err) = pool.warm(&self.config, &name).await {
+                        eprintln!("Warmup deferred for {name} ({err})");
+                        self.state.lock().unwrap().warm_after =
+                            Some(Instant::now() + Duration::from_secs(300));
+                    }
+                    self.complete(&pool, None);
+                }
                 Step::Manual(action, tx) => {
+                    let unload = matches!(action, Admin::Unload);
+                    let load = matches!(action, Admin::Load(..));
                     let result = match action {
                         Admin::Load(name, full) => {
                             pool.ensure(&self.config, &name, full).await.map(|_| None)
@@ -315,6 +366,10 @@ impl Scheduler {
                         }
                         Admin::Clear => cache::clear(self.config.clone()).await.map(Some),
                     };
+                    if unload || load {
+                        self.state.lock().unwrap().warm_after =
+                            load.then(|| Instant::now() + self.restore_delay());
+                    }
                     self.complete(&pool, None);
                     let _ = tx.send(
                         result
@@ -328,6 +383,8 @@ impl Scheduler {
                 }
                 Step::Trim => {
                     let _ = pool.trim().await;
+                    self.state.lock().unwrap().warm_after =
+                        Some(Instant::now() + Duration::from_secs(300));
                     self.complete(&pool, None)
                 }
             }

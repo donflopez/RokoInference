@@ -18,6 +18,8 @@ fn status(state: &Value) {
         state["queued"],
         if state["switching"] == true {
             "switching".into()
+        } else if state["warmModels"].is_array() {
+            "warm pair configured".into()
         } else {
             format!("idle timeout {} s", state["idleSeconds"])
         }
@@ -26,7 +28,22 @@ fn status(state: &Value) {
         println!("Loaded window {ctx} tokens")
     }
     if let Some(p) = state["parked"].as_str() {
-        println!("Model in RAM {p}")
+        println!("Model in RAM {p} • {} tokens", state["parkedContext"])
+    }
+    if let Some(pair) = state["warmModels"].as_array() {
+        let names = pair
+            .iter()
+            .filter_map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join(" + ");
+        if state["warmingEnabled"] == true {
+            println!(
+                "Keep warm {names} • restore after {} s idle",
+                state["restoreSeconds"]
+            );
+        } else {
+            println!("Warmup paused for {names} until the next load");
+        }
     }
     if let Some(rows) = state["profiles"].as_object() {
         for (name, p) in rows {

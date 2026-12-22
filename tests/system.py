@@ -57,6 +57,7 @@ class Fixture:
         self.env["ROKO_PROFILES"] = str(root / "fixture-profiles.json")
         models = json.loads((repo / "vllm/profiles.json").read_text())
         for model in models.values():
+            model["gpu_min_mib"] = 1024
             for kind in ("fast", "full"):
                 if kind in model:
                     model[kind].update(ram_gib=1, floor_gib=1)
@@ -173,7 +174,7 @@ def test(f):
     def parked(name):
         value = f.ctl()["parked"]
         available = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) >> 20
-        assert value == name or (value is None and available < 23)
+        assert value == name or (value is None and available < 6)
         return value == name
 
     warm = parked("muse")
@@ -195,6 +196,53 @@ def test(f):
     assert f.ctl("clear-cache")["bytes"] == 4096 and not block.exists() and keep.exists()
     assert len((f.root / "starts").read_text().splitlines()) == 8 + (not warm) + (not idle_warm)
     print("PASS RAM-only storage fallback, purge scope and sleeping engine reuse")
+
+
+def warm_test(f):
+    def pair():
+        s = f.ctl()
+        return s["ready"] and s["model"] == "muse" and s["parked"] == "nemotron"
+
+    def starts():
+        return (f.root / "starts").read_text().splitlines()
+
+    eventually(pair)
+    assert starts() == ["muse 131072 True", "nemotron 1048576 True"]
+    assert f.ctl()["parkedContext"] == 1048576
+    bench = subprocess.run([sys.executable, "-I", str(repo / "tests/live.py"), "--switches", "1"],
+                           env=f.env, check=True, capture_output=True, text=True, timeout=12)
+    assert bench.stdout.count("switch median") == bench.stdout.count("first token median") == 2
+    for _ in range(2):
+        f.send(body("hot", "nemotron"))
+        f.send(body("hot", "muse"))
+    time.sleep(1.4)
+    assert pair() and len(starts()) == 2
+    f.send(body("promote" * 21000))
+    assert f.ctl()["context"] == 1048576 and pair()
+    f.send(body("hot", "nemotron"))
+    f.send(body("hot", "muse"))
+    assert len(starts()) == 3 and f.ctl()["context"] == 1048576
+    f.send(body("temporary", "qwen"))
+    assert f.ctl()["model"] == "main" and f.ctl()["parked"] == "muse"
+    assert len(starts()) == 4
+    eventually(pair)
+    assert len(starts()) == 5 and starts()[-1].startswith("nemotron ")
+    f.ctl("unload")
+    time.sleep(1.4)
+    assert not f.ctl()["warmingEnabled"] and not f.ctl()["model"]
+    f.ctl("clear-cache")
+    f.send(body("after manual unload"))
+    eventually(pair)
+    assert len(starts()) == 7 and f.ctl()["warmingEnabled"]
+    f.ctl("unload")
+    (f.root / "fail_warmup").touch()
+    f.ctl("load/muse")
+    eventually(lambda: len(starts()) == 9 and f.ctl()["ready"])
+    time.sleep(1.2)
+    assert len(starts()) == 9 and f.ctl()["model"] == "muse"
+    f.send(body("still ready"))
+    print("PASS benchmark checks and recovery of the active model after failed warmup")
+    print("PASS automatic warm pair, no idle eviction, hot swaps, context expansion, Qwen on demand and manual unload")
 
 
 def bench(f):
@@ -223,3 +271,12 @@ if __name__ == "__main__":
             (bench if "--bench" in sys.argv else test)(fixture)
         finally:
             fixture.stop()
+    if "--bench" not in sys.argv and int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) >= 6 << 20:
+        with tempfile.TemporaryDirectory() as d:
+            fixture = Fixture(Path(d))
+            fixture.env["ROKO_WARM_MODELS"] = "muse,nemotron"
+            try:
+                fixture.start()
+                warm_test(fixture)
+            finally:
+                fixture.stop()

@@ -88,6 +88,7 @@ pub struct Config {
     pub kv: PathBuf,
     pub profiles: Profiles,
     pub image: Image,
+    pub warm: Option<[String; 2]>,
     pub idle: Duration,
     pub port: u16,
 }
@@ -105,6 +106,19 @@ fn simple(s: &str) -> bool {
         && s.len() <= 48
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+fn warm_pair(value: &str, profiles: &Profiles) -> Result<Option<[String; 2]>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if let Some((a, b)) = value.split_once(',')
+        && a != b
+        && profiles.contains_key(a)
+        && profiles.contains_key(b)
+    {
+        return Ok(Some([a.to_owned(), b.to_owned()]));
+    }
+    Err("ROKO_WARM_MODELS must name two different profiles".into())
 }
 fn validate(profiles: &Profiles) -> Result<()> {
     let mut ids = HashSet::new();
@@ -148,6 +162,7 @@ impl Config {
             None => serde_json::from_str(include_str!("../vllm/profiles.json"))?,
         };
         validate(&profiles)?;
+        let warm = warm_pair(&env::var("ROKO_WARM_MODELS").unwrap_or_default(), &profiles)?;
         let port = number("ROKO_LLM_PORT", 18001)?.try_into()?;
         if port == 0 {
             return Err("invalid port".into());
@@ -159,6 +174,7 @@ impl Config {
             cache: path("ROKO_BUILD_CACHE", base.join(".cache/roko-vllm")),
             kv: path("ROKO_KV_ROOT", base.join(".cache/roko-vllm-kv")),
             profiles,
+            warm,
             port,
             idle: Duration::from_secs(number("ROKO_LLM_IDLE_SECONDS", 900)?.min(31536000)),
             image: serde_json::from_str(include_str!("../vllm/engine.json"))?,
@@ -166,6 +182,11 @@ impl Config {
     }
     pub fn control(&self) -> PathBuf {
         self.runtime.join("control.sock")
+    }
+    pub fn preferred(&self, name: &str) -> bool {
+        self.warm
+            .as_ref()
+            .is_some_and(|pair| pair.iter().any(|n| n == name))
     }
     pub fn socket(&self, name: &str) -> PathBuf {
         self.runtime.join(name).join("engine.sock")
@@ -263,6 +284,14 @@ mod tests {
         let mut models: Profiles =
             serde_json::from_str(include_str!("../vllm/profiles.json")).unwrap();
         validate(&models).unwrap();
+        assert!(warm_pair("", &models).unwrap().is_none());
+        assert_eq!(
+            warm_pair("muse,nemotron", &models).unwrap().unwrap(),
+            ["muse", "nemotron"]
+        );
+        for bad in ["muse", "main,main", "muse,fake", "muse,nemotron,main"] {
+            assert!(warm_pair(bad, &models).is_err());
+        }
         assert_eq!(
             models
                 .values()

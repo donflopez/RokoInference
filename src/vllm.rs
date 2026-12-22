@@ -163,7 +163,11 @@ async fn launch_command(
         "HF_HUB_OFFLINE=1",
         "HF_HUB_DISABLE_TELEMETRY=1",
         "OMP_NUM_THREADS=1",
-        "PYTORCH_ALLOC_CONF=expandable_segments:True",
+        if w.args.iter().any(|arg| arg == "--offload-group-size") {
+            "PYTORCH_ALLOC_CONF=expandable_segments:True,pinned_max_round_threshold_mb:1,pinned_max_cached_size_mb:8"
+        } else {
+            "PYTORCH_ALLOC_CONF=expandable_segments:True"
+        },
         "TORCHINDUCTOR_COMPILE_THREADS=4",
         "TOKENIZERS_PARALLELISM=false",
         "TORCHINDUCTOR_CACHE_DIR=/root/.cache/torchinductor",
@@ -264,6 +268,7 @@ pub struct Engine {
     pub context: u64,
     pub client: Client,
     pub can_sleep: bool,
+    pub first_sleep_gib: u64,
     pub need: u64,
     child: Child,
 }
@@ -311,7 +316,13 @@ impl Engine {
         self.rpc("sleep?level=1&mode=wait&reset_connector=false", "sleeping")
             .await?;
         self.need = free_gpu().await?.saturating_sub(before) + 192;
-        eprintln!("Parked {} in {} ms", self.name, then.elapsed().as_millis());
+        eprintln!(
+            "Parked {} in {} ms, {} GiB RAM available, {} MiB to wake",
+            self.name,
+            then.elapsed().as_millis(),
+            available(),
+            self.need
+        );
         Ok(())
     }
     pub async fn wake(&self) -> Result<()> {
@@ -366,6 +377,7 @@ impl Engine {
             client,
             context: 0,
             can_sleep: park,
+            first_sleep_gib: m.gpu_min_mib.div_ceil(1024).saturating_add(1).max(6),
             need: 0,
             child,
         };

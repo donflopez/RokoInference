@@ -41,6 +41,8 @@ assert args[0] == "run"
 assert args[args.index("--network") + 1] == "none"
 assert "--pull=never" in args and "--log-driver=none" in args
 assert "--no-enable-log-requests" in args
+if "--offload-group-size" in args:
+    assert any("pinned_max_round_threshold_mb:1" in arg for arg in args)
 model = args[args.index("--served-model-name") + 1]
 limit = int(args[args.index("--max-model-len") + 1])
 sock_dir = next(a.split(":")[0] for a in args if a.endswith(":/sockets:rw"))
@@ -57,6 +59,8 @@ with (root / "starts").open("a") as log:
 if (root / "oom").exists():
     (root / "oom").unlink()
     sys.exit("CUDA out of memory")
+if model == "nemotron" and (root / "fail_warmup").exists():
+    sys.exit("fixture startup failure")
 running.touch()
 signal.signal(signal.SIGTERM, lambda *_: (running.unlink(missing_ok=True), sys.exit(0)))
 
@@ -99,7 +103,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"error": "maximum context length"}, 400)
         if b"malformed" in body:
             return self.reply({"error": "invalid tool"}, 400)
-        if b"benchmark" in body[:128]:
+        if b"Return the six-digit code alone" in body:
+            code = json.loads(body)["messages"][1]["content"].split("The code is ")[1][:6]
+            event = {"choices": [{"delta": {"content": code}}], "usage": {"prompt_tokens": 500}}
+            data = b"data: " + json.dumps(event).encode() + b"\n\n"
+        elif b"benchmark" in body[:128]:
             data = b"data: ok\n\n"
         else:
             data = b"data: " + hashlib.sha256(body).hexdigest().encode() + b"\n\n"

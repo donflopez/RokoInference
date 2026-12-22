@@ -75,9 +75,19 @@ To test persistent reuse, add `--pause`. Once paused, run `roko-llm unload` in a
 
 ### Runtime behavior
 
-One model runs on the GPU. A second can remain parked in host RAM. The scheduler permits two simultaneous streams and 32 waiting jobs. A stream holds its slot until completion or cancellation. Up to six same-model follow-ups can pass a waiting switch within 12 seconds, with a 650 ms grace period after a response. A single body is limited to 64 MiB with a shared 256 MiB admission budget.
+One model runs on the GPU. A second can remain parked in host RAM. The scheduler permits two simultaneous streams and 32 waiting jobs. A stream holds its slot until completion or cancellation. Up to six same-model follow-ups can pass a waiting switch within 12 seconds. The 650 ms grace period after a response is skipped when the requested engine is already parked with a large enough window. A single body is limited to 64 MiB with a shared 256 MiB admission budget.
 
 Large prompts can trigger token counting and one retry with the full profile. The larger Muse and Qwen profiles move some weights through RAM and can decode more slowly. On GPU allocation failure the service can retry once before using a GPU-only fallback without the extra cache tiers. Low memory may evict a parked model. Idle parking defaults to 900 seconds. The disk cache has no time-based expiry.
+
+### Keeping two engines warm
+
+Set `ROKO_WARM_MODELS=muse,nemotron` in the service environment for a dedicated GPU. These are profile names. On startup the service loads Muse, parks its weights in RAM, starts Nemotron and switches back to Muse if resources permit. Incoming chats take priority between loads. Cold starts already in progress run to completion.
+
+The normal idle timer leaves this pair resident. Qwen starts only on request and may displace one engine. After 60 quiet seconds (or the configured positive idle timeout if shorter), the service restores the pair. `roko-llm unload` suspends this policy until the next load, chat or service restart. Use it to free VRAM for another application.
+
+The pair starts with Muse at 131,072 tokens and Nemotron at 1,048,576. Long requests still promote Muse to 1,048,576 and Qwen to 262,144. A larger window may require a cold reload or eviction. If the expanded profile prevents the pair from fitting, an idle engine can return to its ordinary window. No request is shortened to keep another engine warm. The service checks available RAM before parking, releases the parked engine below 6 GiB available and backs off after a failed background start.
+
+Run `roko-llm status` to see both loaded windows. Once both are idle, `python3 -I tests/live.py --switches 3` times three round trips using the control socket, then three more using short synthetic chat requests with fresh salts. It checks the answer and reports median and range in each direction. First-token measurements include switching, prompt processing and any reasoning tokens that arrive first. The test stops if a competing request or eviction changes the expected pair.
 
 ### Configuration
 
@@ -93,6 +103,7 @@ Use `~/.config/roko-inference/environment` for the systemd service. Export the s
 | `ROKO_KV_ROOT` | `~/.cache/roko-vllm-kv` |
 | `ROKO_LLM_PORT` | `18001` on IPv4 loopback |
 | `ROKO_LLM_IDLE_SECONDS` | `900`, or `0` to keep the active model loaded |
+| `ROKO_WARM_MODELS` | Unset for on-demand loading. Set two comma-separated profile names to retain a pair |
 
 ## Testing and performance
 
@@ -106,7 +117,7 @@ python3 -I tests/system.py target/release/roko-inference --bench
 scripts/test-vllm
 ```
 
-The system test uses temporary credentials, simulated downloads, synthetic requests and an isolated HTTP engine on Unix sockets. It exercises parking when at least 23 GiB of RAM is available and cold switching on smaller machines. The benchmark sends 25 warmups and 100 measured requests per size over a persistent loopback connection. It measures end-to-end router and fixture latency, excluding model computation. The container tests use the pinned image offline and require no GPU.
+The system test uses temporary credentials, simulated downloads, synthetic requests and an isolated HTTP engine on Unix sockets. It exercises parking with a reduced memory budget when at least 6 GiB of RAM is available. The router benchmark sends 25 warmups and 100 measured requests per size over a persistent loopback connection. It measures end-to-end router and fixture latency, excluding model computation. The container tests use the pinned image offline and require no GPU.
 
 On the development PC, the median of three runs gave the following p50 latencies against the same fixture. Real prompt prefill, model startup and decoding are separate costs.
 
