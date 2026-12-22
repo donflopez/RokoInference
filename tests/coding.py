@@ -176,6 +176,7 @@ def benchmark(stream, control):
         with tempfile.TemporaryDirectory() as folder:
             row = run(case, Path(folder), stream)
         row["busy_at_start"] = state["busy"]
+        row["parked_at_start"] = state["parked"]
         print(json.dumps(row), flush=True)
         results.append(row)
     print(json.dumps(dict(passed=sum(r["passed"] for r in results), cases=len(results),

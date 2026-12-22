@@ -77,7 +77,7 @@ def control(target=None, allow_active=False):
         status = json.loads(response.read())
         if response.status != 200 or not status["ready"] or (not allow_active and (status["busy"] or status["queued"])):
             raise RuntimeError("Wait for an idle, ready service")
-        if not status["warmModels"] or set(status["warmModels"]) != {status["model"], status["parked"]}:
+        if not allow_active and set(status["warmModels"] or []) != {status["model"], status["parked"]}:
             raise RuntimeError("Both preferred engines must stay resident")
         return status
     finally:
