@@ -47,7 +47,7 @@ The previous Node service uses the same port, key, control socket, model paths a
 | `nemotron` | `nemotron` | 1,048,576 | 1,048,576 | 2 GiB | 12 GiB |
 | `main` | `qwen` | 65,536 | 262,144 | 2 / 6 GiB | 4 / 8 GiB |
 
-The budgets separated by a slash apply to ordinary and full windows in that order. Input, tools, images and generated tokens share the context. RokoBot keeps its existing `/model` aliases. Clients choose the model in each request.
+The budgets separated by a slash apply to ordinary and full windows in that order. These are the on-demand budgets. In a warm pair, each model caps its host KV allocation at the ordinary amount to reserve RAM for both sets of weights. Input, tools, images and generated tokens share the context. RokoBot keeps its existing `/model` aliases. Clients choose the model in each request.
 
 | Command | Effect |
 | --- | --- |
@@ -81,11 +81,20 @@ Large prompts can trigger token counting and one retry with the full profile. Th
 
 ### Keeping two engines warm
 
-Set `ROKO_WARM_MODELS=muse,nemotron` in the service environment for a dedicated GPU. These are profile names. On startup the service loads Muse, parks its weights in RAM, starts Nemotron and switches back to Muse if resources permit. Incoming chats take priority between loads. Cold starts already in progress run to completion.
+For a dedicated GPU, add the following lines to `~/.config/roko-inference/environment` and restart the idle user service.
 
-The normal idle timer leaves this pair resident. Qwen starts only on request and may displace one engine. After 60 quiet seconds (or the configured positive idle timeout if shorter), the service restores the pair. `roko-llm unload` suspends this policy until the next load, chat or service restart. Use it to free VRAM for another application.
+```ini
+ROKO_WARM_MODELS=muse,nemotron
+ROKO_WARM_FULL=1
+```
 
-The pair starts with Muse at 131,072 tokens and Nemotron at 1,048,576. Long requests still promote Muse to 1,048,576 and Qwen to 262,144. A larger window may require a cold reload or eviction. If the expanded profile prevents the pair from fitting, an idle engine can return to its ordinary window. No request is shortened to keep another engine warm. The service checks available RAM before parking, releases the parked engine below 6 GiB available and backs off after a failed background start.
+The names are profile keys. On startup the service loads Muse, parks its weights in RAM, starts Nemotron and switches back to Muse if resources permit. Incoming chats take priority between loads. Cold starts already in progress run to completion.
+
+The normal idle timer leaves this pair resident. Qwen starts only on request. When both engines are resident, the service preferentially retains the first profile in RAM, since Muse needs more free VRAM at startup. After 60 quiet seconds (or the configured positive idle timeout if shorter), the service restores the pair. `roko-llm unload` suspends this policy until the next load, chat or service restart. Use it to free VRAM for another application.
+
+With `ROKO_WARM_FULL=1`, the pair targets 1,048,576 tokens for each engine. The first park of an expanded profile includes an extra wake and park to measure how much VRAM it needs after the one-time startup allocations disappear. Each model gets 2 GiB of RAM for prompt caching. Disk budgets and active context limits are unchanged. Long repeated prefixes may require more disk reads or prefill with the smaller host buffer. For faster short-prompt decoding, omit the second setting to start Muse with 131,072 tokens.
+
+Long requests can still promote Muse to 1,048,576 and Qwen to 262,144. A larger window may require a cold reload or eviction. If the expanded profile prevents the pair from fitting, an idle engine can return to its ordinary window. No request is shortened to keep another engine warm. The service checks available RAM before parking, releases the parked engine below 6 GiB available and backs off after a failed background start.
 
 Run `roko-llm status` to see both loaded windows. Once both are idle, `python3 -I tests/live.py --switches 3` times three round trips using the control socket, then three more using short synthetic chat requests with fresh salts. It checks the answer and reports median and range in each direction. First-token measurements include switching, prompt processing and any reasoning tokens that arrive first. The test stops if a competing request or eviction changes the expected pair.
 
@@ -104,6 +113,7 @@ Use `~/.config/roko-inference/environment` for the systemd service. Export the s
 | `ROKO_LLM_PORT` | `18001` on IPv4 loopback |
 | `ROKO_LLM_IDLE_SECONDS` | `900`, or `0` to keep the active model loaded |
 | `ROKO_WARM_MODELS` | Unset for on-demand loading. Set two comma-separated profile names to retain a pair |
+| `ROKO_WARM_FULL` | `0` for ordinary warmup, `1` to prefer full windows during warmup |
 
 ## Testing and performance
 
@@ -126,3 +136,14 @@ On the development PC, the median of three runs gave the following p50 latencies
 | 1 KiB | 0.657 ms | 0.083 ms |
 | 64 KiB | 0.762 ms | 0.142 ms |
 | 512 KiB | 2.496 ms | 0.999 ms |
+
+### Live switching on the RTX 4090
+
+Both profiles reported 1,048,576 tokens. A restart took about 66 seconds to get both engines ready, including the first weight backups. Four round trips per measurement with `python3 -I tests/live.py --switches 4` produced the following results. Each chat used a fresh salt and verified a different six-digit answer.
+
+| Destination | Median switch | Median time to first token including switch | First-token range | Prompt tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Nemotron | 1.502 s | 1.614 s | 1.577–1.620 s | 425 |
+| Muse | 1.412 s | 2.349 s | 2.343–2.450 s | 556 |
+
+All eight chats answered correctly. These numbers cover short synthetic requests with no competing work. In a previous run, the first Nemotron chat took 6.161 seconds. A cold Qwen request took 30.732 seconds to its first token. After Qwen finished, the pair recovered automatically and Muse reused 15,616 of 15,772 tokens from the prior synthetic prompt.

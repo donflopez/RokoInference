@@ -165,6 +165,7 @@ impl Scheduler {
         json!({
              "model": s.current, "context": s.context, "parked": s.parked,
              "parkedContext": s.parked_context, "warmModels": self.config.warm,
+             "warmFull": self.config.warm_full,
              "warmingEnabled": self.config.warm.is_some() && s.warm_after.is_some(),
              "restoreSeconds": self.restore_delay().as_secs(),
              "canSleep": s.sleep, "ready": s.current.is_some() && !s.switching,
@@ -378,7 +379,7 @@ impl Scheduler {
                     );
                 }
                 Step::Idle => {
-                    let _ = pool.park().await;
+                    let _ = pool.park(&self.config).await;
                     self.complete(&pool, None)
                 }
                 Step::Trim => {

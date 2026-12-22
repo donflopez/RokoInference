@@ -280,3 +280,23 @@ if __name__ == "__main__":
                 warm_test(fixture)
             finally:
                 fixture.stop()
+        with tempfile.TemporaryDirectory() as d:
+            fixture = Fixture(Path(d))
+            fixture.env.update(ROKO_WARM_MODELS="muse,nemotron", ROKO_WARM_FULL="1")
+            try:
+                fixture.start()
+                eventually(lambda: fixture.ctl()["ready"] and fixture.ctl()["parked"] == "nemotron")
+                for name in ("nemotron", "muse"):
+                    state = fixture.ctl("load/" + name)
+                    assert state["warmFull"] and state["context"] == state["parkedContext"] == 1048576
+                assert len((fixture.root / "starts").read_text().splitlines()) == 2
+                fixture.ctl("load/nemotron")
+                state=fixture.ctl("load/main")
+                assert state["model"]=="main" and state["parked"]=="muse"
+                eventually(lambda: fixture.ctl()["ready"] and fixture.ctl()["parked"] == "nemotron")
+                assert fixture.ctl()["context"] == fixture.ctl()["parkedContext"] == 1048576
+                assert [s.split()[0] for s in (fixture.root / "starts").read_text().splitlines()] == ["muse","nemotron","qwen","nemotron"]
+                print("PASS preserve primary on Qwen entry from the secondary")
+                print("PASS full-context startup and two-way resume without relaunch")
+            finally:
+                fixture.stop()

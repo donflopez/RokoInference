@@ -89,6 +89,7 @@ pub struct Config {
     pub profiles: Profiles,
     pub image: Image,
     pub warm: Option<[String; 2]>,
+    pub warm_full: bool,
     pub idle: Duration,
     pub port: u16,
 }
@@ -119,6 +120,16 @@ fn warm_pair(value: &str, profiles: &Profiles) -> Result<Option<[String; 2]>> {
         return Ok(Some([a.to_owned(), b.to_owned()]));
     }
     Err("ROKO_WARM_MODELS must name two different profiles".into())
+}
+fn reserve_pair_memory(profiles: &mut Profiles, pair: &[String; 2]) {
+    for name in pair {
+        let model = profiles.get_mut(name).unwrap();
+        if let Some(ordinary) = &model.fast {
+            let saved = model.full.ram_gib.saturating_sub(ordinary.ram_gib);
+            model.full.ram_gib -= saved;
+            model.full.floor_gib -= saved;
+        }
+    }
 }
 fn validate(profiles: &Profiles) -> Result<()> {
     let mut ids = HashSet::new();
@@ -157,12 +168,15 @@ impl Config {
         let base = PathBuf::from(env::var_os("HOME").ok_or("missing HOME")?);
         let uid = fs::metadata(&base)?.uid();
         let runtime = path("XDG_RUNTIME_DIR", PathBuf::from(format!("/run/user/{uid}")));
-        let profiles = match env::var_os("ROKO_PROFILES") {
+        let mut profiles = match env::var_os("ROKO_PROFILES") {
             Some(file) => serde_json::from_slice(&fs::read(file)?)?,
             None => serde_json::from_str(include_str!("../vllm/profiles.json"))?,
         };
         validate(&profiles)?;
         let warm = warm_pair(&env::var("ROKO_WARM_MODELS").unwrap_or_default(), &profiles)?;
+        if let Some(pair) = &warm {
+            reserve_pair_memory(&mut profiles, pair);
+        }
         let port = number("ROKO_LLM_PORT", 18001)?.try_into()?;
         if port == 0 {
             return Err("invalid port".into());
@@ -175,6 +189,11 @@ impl Config {
             kv: path("ROKO_KV_ROOT", base.join(".cache/roko-vllm-kv")),
             profiles,
             warm,
+            warm_full: match number("ROKO_WARM_FULL", 0)? {
+                0 => false,
+                1 => true,
+                _ => return Err("ROKO_WARM_FULL must be 0 or 1".into()),
+            },
             port,
             idle: Duration::from_secs(number("ROKO_LLM_IDLE_SECONDS", 900)?.min(31536000)),
             image: serde_json::from_str(include_str!("../vllm/engine.json"))?,
@@ -187,6 +206,9 @@ impl Config {
         self.warm
             .as_ref()
             .is_some_and(|pair| pair.iter().any(|n| n == name))
+    }
+    pub fn primary(&self, name: &str) -> bool {
+        self.warm.as_ref().is_some_and(|pair| pair[0] == name)
     }
     pub fn socket(&self, name: &str) -> PathBuf {
         self.runtime.join(name).join("engine.sock")
@@ -305,6 +327,21 @@ mod tests {
         assert_eq!(models["main"].id, "qwen");
         models.get_mut("main").unwrap().id = "nemotron".into();
         assert!(validate(&models).is_err());
+    }
+    #[test]
+    fn warm_memory_reserves_weights_without_limiting_context_or_disk() {
+        let mut profiles: Profiles =
+            serde_json::from_str(include_str!("../vllm/profiles.json")).unwrap();
+        let pair = warm_pair("muse,nemotron", &profiles).unwrap().unwrap();
+        reserve_pair_memory(&mut profiles, &pair);
+        validate(&profiles).unwrap();
+        let full = &profiles["muse"].full;
+        assert_eq!(
+            (full.ram_gib, full.floor_gib, full.disk_gib, full.context),
+            (2, 28, 16, 1048576)
+        );
+        assert_eq!(profiles["main"].full.ram_gib, 6);
+        assert_eq!(profiles["nemotron"].full.context, 1048576);
     }
     #[test]
     fn bad_paths_and_unsafe_modes_fail() {

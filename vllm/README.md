@@ -10,6 +10,8 @@ Both Python modules run inside the pinned container. The Rust build embeds them 
 - [draft-start.py](draft-start.py) validates the pinned source files and applies memory and DFlash changes inside each disposable container. The Muse assistant shares vocabulary weights with the target. Its external store retains the complete sliding window needed by the loader. The Marlin change avoids a large temporary allocation when loading quantized weights. The adapter does not modify the base image or model files.
 - The switcher uses [level-one sleep](https://docs.vllm.ai/en/latest/features/sleep_mode/) and keeps the offload connector alive. A later engine process can recover matching blocks from its profile's disk directory. Linux can satisfy filesystem reads from RAM.
 
+For the [warm pair](../README.md#keeping-two-engines-warm), the scheduler reserves enough RAM for weight backups by limiting the full profile's host KV staging buffer to the ordinary profile's budget. For Muse this reduces the buffer from 8 GiB to 2 GiB. The 16 GiB disk limit and the GPU context allocation stay the same. The launcher limits rounding and caching of large pinned host allocations for profiles with layer offload. If the PyTorch build changes, check the `pinned_max_round_threshold_mb` and `pinned_max_cached_size_mb` allocator options before updating the pin.
+
 Treat KV blocks as sensitive data. The launcher enables the disk tier only on a private directory where the mounted block device reports type `crypt`. Other layouts, including unrecognized encrypted volumes, fall back to RAM. The cache contains tensors and layout metadata. The service does not store prompt or response transcripts. Keep the runtime, build cache, KV directory and local key out of version control.
 
 ## Profiles
@@ -26,5 +28,6 @@ The storage namespace includes the image ID, absolute model paths and effective 
 2. Review the startup transformations and external tier interface against that exact image. Recheck the source hashes after reviewing each change. The adapter refuses unexpected source files.
 3. Rebuild and run `roko-inference fetch image`, then `scripts/test-vllm`. This uses a disposable, network-disabled container with synthetic inputs. The missing-file and low-space cases intentionally generate I/O failures.
 4. On an idle GPU, exercise all configured profiles, tokenization, sleep and wake. Send two synthetic requests sharing an identical prefix and session salt but different suffixes, unloading and reloading the engine between them. Check answers and the NVMe token counter. Repeat with a different salt and verify zero reuse.
+5. With both warm windows loaded, run `python3 -I tests/live.py --switches 4`. Check that neither engine restarts. Request the third profile from both directions and check that the pair returns after the quiet interval.
 
 The vLLM extension interface is experimental. Keep the upstream image pin, Python adapters and tests in the same revision. Check the model providers' licensing and access terms before distributing any model files.

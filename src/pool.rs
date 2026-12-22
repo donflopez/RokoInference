@@ -36,12 +36,22 @@ impl Pool {
     pub async fn trim(&mut self) -> Result<()> {
         release(&mut self.parked).await
     }
-    pub async fn park(&mut self) -> Result<()> {
+    pub async fn park(&mut self, c: &Config) -> Result<()> {
+        if self.engine.is_some() {
+            self.trim().await?;
+        }
         let Some(mut old) = self.engine.take() else {
             return Ok(());
         };
-        self.trim().await?;
-        if can_park(&old) && old.park().await.is_ok() {
+        let profile = &c.profiles[&old.name];
+        let measure_steady_use = old.need == 0
+            && c.preferred(&old.name)
+            && profile.fast.is_some()
+            && old.context >= profile.full.context;
+        if can_park(&old)
+            && old.park().await.is_ok()
+            && (!measure_steady_use || (old.wake().await.is_ok() && old.park().await.is_ok()))
+        {
             self.parked = Some(old);
             Ok(())
         } else {
@@ -76,7 +86,11 @@ impl Pool {
             return (other == primary && active.need == 0 && can_park(active)).then_some(primary);
         }
         let profile = &c.profiles[&active.name];
-        if profile.fast.is_some()
+        if active.can_sleep
+            && profile
+                .fast
+                .as_ref()
+                .is_some_and(|w| w.context < profile.full.context)
             && active.context >= profile.full.context
             && available() < profile.full.floor_gib
         {
@@ -89,25 +103,42 @@ impl Pool {
         can_park(active).then_some(other)
     }
     pub async fn warm(&mut self, c: &Config, name: &str) -> Result<()> {
-        if self.engine.as_ref().is_some_and(|e| e.name == name) {
+        let ordinary = self.engine.as_ref().is_some_and(|e| e.name == name);
+        if ordinary {
             eprintln!("Returning idle {name} to its ordinary window for the warm pair");
             release(&mut self.engine).await?;
         }
         if !self.engine.as_ref().is_some_and(|e| c.preferred(&e.name))
             || self.parked.as_ref().is_some_and(|e| e.name == name)
         {
-            return self.ensure(c, name, false).await;
+            let full = c.warm_full
+                && !ordinary
+                && self.parked.is_none()
+                && available() >= c.profiles[name].full.floor_gib;
+            return self.ensure(c, name, full).await;
         }
         self.prune();
         if !self.engine.as_ref().is_some_and(can_park) {
             return Err("insufficient RAM for warmup".into());
         }
-        self.park().await?;
+        self.park(c).await?;
         let Some(previous) = self.parked.as_ref() else {
             return Err("could not park active model".into());
         };
+        if c.primary(name) && free_gpu().await? < c.profiles[name].gpu_min_mib {
+            eprintln!("Restoring primary {name} first for GPU startup headroom");
+            self.trim().await?;
+            return self
+                .ensure(
+                    c,
+                    name,
+                    c.warm_full && available() >= c.profiles[name].full.floor_gib,
+                )
+                .await;
+        }
         let restore = previous.name.clone();
-        match Engine::launch(c, name, false, true, true, &AtomicBool::new(false)).await {
+        let full = c.warm_full && available() >= c.profiles[name].full.floor_gib;
+        match Engine::launch(c, name, full, true, true, &AtomicBool::new(false)).await {
             Ok(e) => {
                 self.engine = Some(e);
                 Ok(())
@@ -129,11 +160,11 @@ impl Pool {
         if self.matches(c, name, full) {
             return Ok(());
         }
-        if self
-            .engine
-            .as_ref()
-            .is_some_and(|e| e.name == name || (c.preferred(name) && !c.preferred(&e.name)))
-        {
+        let keep_primary =
+            !c.preferred(name) && self.parked.as_ref().is_some_and(|p| c.primary(&p.name));
+        if self.engine.as_ref().is_some_and(|e| {
+            keep_primary || e.name == name || (c.preferred(name) && !c.preferred(&e.name))
+        }) {
             release(&mut self.engine).await?
         }
         if self
@@ -153,7 +184,7 @@ impl Pool {
         } else {
             None
         };
-        self.park().await?;
+        self.park(c).await?;
         if let Some(target) = target {
             let mut free = free_gpu().await?;
             if free < target.need && self.parked.is_some() {
