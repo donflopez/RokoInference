@@ -121,15 +121,20 @@ fn warm_pair(value: &str, profiles: &Profiles) -> Result<Option<[String; 2]>> {
     }
     Err("ROKO_WARM_MODELS must name two different profiles".into())
 }
-fn reserve_pair_memory(profiles: &mut Profiles, pair: &[String; 2]) {
+fn reserve_pair_memory(profiles: &mut Profiles, pair: &[String; 2], limit: u64) -> Result<()> {
+    if !(1..=512).contains(&limit) {
+        return Err("ROKO_WARM_KV_GIB must be between 1 and 512".into());
+    }
     for name in pair {
         let model = profiles.get_mut(name).unwrap();
-        if let Some(ordinary) = &model.fast {
-            let saved = model.full.ram_gib.saturating_sub(ordinary.ram_gib);
-            model.full.ram_gib -= saved;
-            model.full.floor_gib -= saved;
+        let cap = model.fast.as_ref().map_or(limit, |w| w.ram_gib.min(limit));
+        for window in model.fast.iter_mut().chain([&mut model.full]) {
+            let saved = window.ram_gib.saturating_sub(cap);
+            window.ram_gib -= saved;
+            window.floor_gib -= saved;
         }
     }
+    Ok(())
 }
 fn validate(profiles: &Profiles) -> Result<()> {
     let mut ids = HashSet::new();
@@ -175,7 +180,7 @@ impl Config {
         validate(&profiles)?;
         let warm = warm_pair(&env::var("ROKO_WARM_MODELS").unwrap_or_default(), &profiles)?;
         if let Some(pair) = &warm {
-            reserve_pair_memory(&mut profiles, pair);
+            reserve_pair_memory(&mut profiles, pair, number("ROKO_WARM_KV_GIB", 512)?)?;
         }
         let port = number("ROKO_LLM_PORT", 18001)?.try_into()?;
         if port == 0 {
@@ -337,7 +342,7 @@ mod tests {
         let mut profiles: Profiles =
             serde_json::from_str(include_str!("../vllm/profiles.json")).unwrap();
         let pair = warm_pair("muse,nemotron", &profiles).unwrap().unwrap();
-        reserve_pair_memory(&mut profiles, &pair);
+        reserve_pair_memory(&mut profiles, &pair, 512).unwrap();
         validate(&profiles).unwrap();
         let full = &profiles["muse"].full;
         assert_eq!(
@@ -346,6 +351,25 @@ mod tests {
         );
         assert_eq!(profiles["main"].full.ram_gib, 6);
         assert_eq!(profiles["nemotron"].full.context, 1048576);
+    }
+    #[test]
+    fn warm_cap_only_changes_pair_host_buffers_and_their_ram_checks() {
+        let mut profiles: Profiles =
+            serde_json::from_str(include_str!("../vllm/profiles.json")).unwrap();
+        let pair = warm_pair("muse,nemotron", &profiles).unwrap().unwrap();
+        assert!(reserve_pair_memory(&mut profiles, &pair, 0).is_err());
+        assert!(reserve_pair_memory(&mut profiles, &pair, 513).is_err());
+        reserve_pair_memory(&mut profiles, &pair, 1).unwrap();
+        validate(&profiles).unwrap();
+        for (name, floor, disk) in [("muse", 27, 16), ("nemotron", 10, 12)] {
+            let full = &profiles[name].full;
+            assert_eq!(
+                (full.ram_gib, full.floor_gib, full.disk_gib, full.context),
+                (1, floor, disk, 1048576)
+            );
+        }
+        assert_eq!(profiles["muse"].fast.as_ref().unwrap().ram_gib, 1);
+        assert_eq!(profiles["main"].full.ram_gib, 6);
     }
     #[test]
     fn bad_paths_and_unsafe_modes_fail() {

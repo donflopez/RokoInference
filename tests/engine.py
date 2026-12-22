@@ -62,6 +62,8 @@ if "--enable-sleep-mode" in args:
     else:
         opts = json.loads(args[args.index("--kv-transfer-config") + 1])
         assert opts["kv_connector_extra_config"]["secondary_tiers"][0]["type"] == "PrivateNVMe"
+        cap = 1 if "ROKO_WARM_KV_GIB" in os.environ and model in ("muse", "nemotron") else 2
+        assert opts["kv_connector_extra_config"]["cpu_bytes_to_use"] == cap << 30
 with (root / "starts").open("a") as log:
     print(model, limit, "--enable-sleep-mode" in args, file=log)
 if (root / "oom").exists():

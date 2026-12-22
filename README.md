@@ -93,7 +93,9 @@ The names are profile keys. On startup the service loads Muse, parks its weights
 
 The normal idle timer leaves this pair resident. Qwen starts only on request. When both engines are resident, the service preferentially retains the first profile in RAM, since Muse needs more free VRAM at startup. After 60 quiet seconds (or the configured positive idle timeout if shorter), the service restores the pair. `roko-llm unload` suspends this policy until the next load, chat or service restart. Use it to free VRAM for another application.
 
-With `ROKO_WARM_FULL=1`, the pair targets 1,048,576 tokens for each engine. The first park of an expanded profile includes an extra wake and park to measure how much VRAM it needs after the one-time startup allocations disappear. Each model gets 2 GiB of RAM for prompt caching. Disk budgets and active context limits are unchanged. Long repeated prefixes may require more disk reads or prefill with the smaller host buffer. For faster short-prompt decoding, omit the second setting to start Muse with 131,072 tokens.
+With `ROKO_WARM_FULL=1`, the pair targets 1,048,576 tokens for each engine. The first park of an expanded profile includes an extra wake and park to measure how much VRAM it needs after the one-time startup allocations disappear. For faster short-prompt decoding, omit the second setting to start Muse with 131,072 tokens.
+
+The bundled warm profiles reserve 2 GiB of RAM each for prompt caching by default. On a 64 GiB host, set `ROKO_WARM_KV_GIB=1` to free another 2 GiB for the weight backups and other applications. This caps only the two warm engines' host buffers. GPU cache sizes, disk budgets and context limits stay unchanged. Long repeated prefixes may need more disk reads or prefill.
 
 Long requests can still promote Muse to 1,048,576 and Qwen to 262,144. A larger window may require a cold reload or eviction. If the expanded profile prevents the pair from fitting, an idle engine can return to its ordinary window. No request is shortened to keep another engine warm. The service checks available RAM before parking, releases the parked engine below 6 GiB available and backs off after a failed background start.
 
@@ -115,6 +117,7 @@ Use `~/.config/roko-inference/environment` for the systemd service. Export the s
 | `ROKO_LLM_IDLE_SECONDS` | `900`, or `0` to keep the active model loaded |
 | `ROKO_WARM_MODELS` | Unset for on-demand loading. Set two comma-separated profile names to retain a pair |
 | `ROKO_WARM_FULL` | `0` for ordinary warmup, `1` to prefer full windows during warmup |
+| `ROKO_WARM_KV_GIB` | Unset for the ordinary profile budget. Set a cap of 1–512 GiB per warm model |
 
 ## Testing and performance
 

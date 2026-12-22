@@ -60,7 +60,7 @@ class Fixture:
             model["gpu_min_mib"] = 1024
             for kind in ("fast", "full"):
                 if kind in model:
-                    model[kind].update(ram_gib=1, floor_gib=1)
+                    model[kind].update(ram_gib=2, floor_gib=2)
         Path(self.env["ROKO_PROFILES"]).write_text(json.dumps(models))
         for model in models.values():
             for field in ("weights", "draft"):
@@ -282,7 +282,7 @@ if __name__ == "__main__":
                 fixture.stop()
         with tempfile.TemporaryDirectory() as d:
             fixture = Fixture(Path(d))
-            fixture.env.update(ROKO_WARM_MODELS="muse,nemotron", ROKO_WARM_FULL="1")
+            fixture.env.update(ROKO_WARM_MODELS="muse,nemotron", ROKO_WARM_FULL="1", ROKO_WARM_KV_GIB="1")
             try:
                 fixture.start()
                 eventually(lambda: fixture.ctl()["ready"] and fixture.ctl()["parked"] == "nemotron")
