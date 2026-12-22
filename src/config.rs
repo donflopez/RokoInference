@@ -266,6 +266,10 @@ impl Config {
                 "roko_kv.py",
                 include_bytes!("../vllm/roko_kv.py").as_slice(),
             ),
+            (
+                "roko_muse.py",
+                include_bytes!("../vllm/roko_muse.py").as_slice(),
+            ),
         ] {
             let tmp = self.runtime.join(format!("{name}.{}", std::process::id()));
             let mut f = OpenOptions::new()

@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 import re
+import runpy
 import secrets
 import socket
 import statistics
@@ -21,10 +22,25 @@ def probe(model, token, salt, code, repeats=1300):
             {"role": "user", "content": prefix + f"\nThe code is {code}. What is the code?"},
         ],
     }
-    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
-    client = http.client.HTTPConnection("127.0.0.1", int(os.getenv("ROKO_LLM_PORT", "18001")), timeout=900)
     start = time.monotonic()
     first, answer, usage = None, "", {}
+    for event in stream(body, token):
+        usage = event.get("usage") or usage
+        if event.get("choices"):
+            delta = event["choices"][0].get("delta") or {}
+            if first is None and any(delta.get(k) for k in ("content", "reasoning", "reasoning_content")):
+                first = time.monotonic() - start
+            answer += delta.get("content") or ""
+    if first is None or re.findall(r"\d{6}", answer) != [str(code)]:
+        raise RuntimeError("Model returned an incorrect code")
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    print(f"{model} correct, first token {first:.3f} s, cached {cached} of {usage['prompt_tokens']}", flush=True)
+    return cached, first
+
+
+def stream(body, token):
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    client = http.client.HTTPConnection("127.0.0.1", int(os.getenv("ROKO_LLM_PORT", "18001")), timeout=900)
     try:
         client.request("POST", "/v1/chat/completions", json.dumps(body), headers)
         response = client.getresponse()
@@ -38,21 +54,11 @@ def probe(model, token, salt, code, repeats=1300):
             event = json.loads(line[6:])
             if event.get("error"):
                 raise RuntimeError("Error in stream")
-            usage = event.get("usage") or usage
-            if event.get("choices"):
-                delta = event["choices"][0].get("delta") or {}
-                if first is None and any(delta.get(k) for k in ("content", "reasoning", "reasoning_content")):
-                    first = time.monotonic() - start
-                answer += delta.get("content") or ""
+            yield event
         else:
             raise RuntimeError("Incomplete stream")
     finally:
         client.close()
-    if first is None or re.findall(r"\d{6}", answer) != [str(code)]:
-        raise RuntimeError("Model returned an incorrect code")
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    print(f"{model} correct, first token {first:.3f} s, cached {cached} of {usage['prompt_tokens']}", flush=True)
-    return cached, first
 
 
 class Control(http.client.HTTPConnection):
@@ -63,13 +69,13 @@ class Control(http.client.HTTPConnection):
         self.sock.connect(str(Path(root) / "control.sock"))
 
 
-def control(target=None):
+def control(target=None, allow_active=False):
     client = Control("localhost", timeout=760)
     try:
         client.request("POST" if target else "GET", "/load/" + target if target else "/status")
         response = client.getresponse()
         status = json.loads(response.read())
-        if response.status != 200 or not status["ready"] or status["busy"] or status["queued"]:
+        if response.status != 200 or not status["ready"] or (not allow_active and (status["busy"] or status["queued"])):
             raise RuntimeError("Wait for an idle, ready service")
         if not status["warmModels"] or set(status["warmModels"]) != {status["model"], status["parked"]}:
             raise RuntimeError("Both preferred engines must stay resident")
@@ -108,10 +114,17 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("model", nargs="?", help="API model ID")
     mode.add_argument("--switches", type=int, metavar="ROUNDS", help="Benchmark both warm models in each direction")
+    mode.add_argument("--coding", action="store_true", help="Run the Muse coding fixtures through the local API")
     parser.add_argument("--pause", action="store_true", help="Wait for a manual engine reload after the first request")
     args = parser.parse_args()
     home = Path(os.getenv("ROKO_INFERENCE_HOME", Path.home() / ".local/share/roko-vllm"))
     token = (home / "local.key").read_text().strip()
+    if args.coding:
+        if args.pause:
+            parser.error("--coding cannot be paused")
+        suite = runpy.run_path(str(Path(__file__).with_name("coding.py")))
+        suite["benchmark"](lambda body: stream(body, token), lambda: control(allow_active=True))
+        raise SystemExit
     if args.switches is not None:
         if args.pause or not 1 <= args.switches <= 50:
             parser.error("use --switches with 1 to 50 rounds and no --pause")

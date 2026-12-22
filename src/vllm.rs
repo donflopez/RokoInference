@@ -176,6 +176,13 @@ async fn launch_command(
         cmd.args(["-e", var]);
     }
     let mut flags = m.flags(w);
+    if flags.iter().any(|arg| arg == "/roko_muse.py") {
+        mount(
+            &mut cmd,
+            &c.runtime.join("roko_muse.py"),
+            "/roko_muse.py:ro",
+        )?;
+    }
     let mut shm = 2;
     if sleepable {
         cmd.args(["-e", "VLLM_SERVER_DEV_MODE=1"]);

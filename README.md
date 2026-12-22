@@ -16,6 +16,7 @@ target/release/roko-inference fetch nemotron
 target/release/roko-inference fetch main
 target/release/roko-inference check
 scripts/test-vllm
+scripts/test-vllm --muse
 scripts/install
 systemctl --user enable --now roko-llm.service
 roko-llm status
@@ -127,7 +128,9 @@ python3 -I tests/system.py target/release/roko-inference --bench
 scripts/test-vllm
 ```
 
-The system test uses temporary credentials, simulated downloads, synthetic requests and an isolated HTTP engine on Unix sockets. It exercises parking with a reduced memory budget when at least 6 GiB of RAM is available. The router benchmark sends 25 warmups and 100 measured requests per size over a persistent loopback connection. It measures end-to-end router and fixture latency, excluding model computation. The container tests use the pinned image offline and require no GPU.
+The system test uses temporary credentials, simulated downloads, synthetic requests and an isolated HTTP engine on Unix sockets. It exercises parking with a reduced memory budget when at least 6 GiB of RAM is available. The router benchmark sends 25 warmups and 100 measured requests per size over a persistent loopback connection. It measures end-to-end router and fixture latency, excluding model computation. The container tests use the pinned image offline and require no GPU. The optional Muse tests use the downloaded tokenizer.
+
+For live coding tests, load the full warm pair with Muse active and run `python3 -I tests/live.py --coding`. Each task gets a temporary directory, a fresh cache salt, low reasoning effort, temperature zero and a fixed seed. The harness sends streaming requests through the authenticated local router. It verifies the resulting text and JSON, compares Python syntax trees and checks SQL results on a restricted in-memory fixture. It accepts only the assigned file and tool operations. It runs no generated Python or shell code. For timing comparisons, use an otherwise idle service and check `busy_at_start` in each result.
 
 On the development PC, the median of three runs gave the following p50 latencies against the same fixture. Real prompt prefill, model startup and decoding are separate costs.
 

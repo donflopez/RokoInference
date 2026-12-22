@@ -2,7 +2,7 @@
 
 This directory travels with RokoInference. [engine.json](engine.json) identifies the [official vLLM container](https://docs.vllm.ai/en/latest/deployment/docker/) by OCI manifest digest, local image ID and source revision. [profiles.json](profiles.json) pins the target and draft model revisions. [The Rust launcher](../src/vllm.rs) runs the verified local image ID with `--pull=never`, no container network, read-only model mounts and a private Unix socket. The model server and its administrative endpoints never bind to a host TCP port.
 
-Both Python modules run inside the pinned container. The Rust build embeds them and writes private copies under the runtime directory when the service starts. The host serving path uses Rust, Podman and the NVIDIA driver tools. No host vLLM or Python environment is needed to serve preinstalled assets.
+The Python adapters run inside the pinned container. The Rust build embeds them and writes private copies under the runtime directory when the service starts. The host serving path uses Rust, Podman and the NVIDIA driver tools. No host vLLM or Python environment is needed to serve preinstalled assets.
 
 ## Components
 
@@ -13,6 +13,16 @@ Both Python modules run inside the pinned container. The Rust build embeds them 
 For the [warm pair](../README.md#keeping-two-engines-warm), the scheduler reserves enough RAM for weight backups by limiting the full profile's host KV staging buffer to the ordinary profile's budget. For Muse this reduces the buffer from 8 GiB to 2 GiB. The 16 GiB disk limit and the GPU context allocation stay the same. The launcher limits rounding and caching of large pinned host allocations for profiles with layer offload. If the PyTorch build changes, check the `pinned_max_round_threshold_mb` and `pinned_max_cached_size_mb` allocator options before updating the pin.
 
 Treat KV blocks as sensitive data. The launcher enables the disk tier only on a private directory where the mounted block device reports type `crypt`. Other layouts, including unrecognized encrypted volumes, fall back to RAM. The cache contains tensors and layout metadata. The service does not store prompt or response transcripts. Keep the runtime, build cache, KV directory and local key out of version control.
+
+## Muse Glimmer 1.5 tool calls
+
+The Muse profile uses the vLLM `muse` reasoning parser. [roko_muse.py](roko_muse.py) extends the matching `MuseEngineToolParser` with a [triggered JSON constraint](https://xgrammar.mlc.ai/docs/latest/structural_tag/structural_tag_api.html). The base parser respects declared string arguments including JSON file contents, numbers and booleans written as text.
+
+For automatic tool choice with an object-valued `call_tool.input`, the constraint starts at the ATEM opening tag for `input` and requires a JSON object before its closing tag. It leaves ordinary text and other parameters free. A client-supplied response format, structured output or conflicting `input` type disables the rule. Tool implementations still validate names, schemas and permissions. A truncated or incomplete call must never be executed.
+
+At startup the Muse container checks the shipped template digest and builds a private copy using the pinned tokenizer's control tokens. Literal source text such as `<|`, `<image>` and `<video>` survives the round trip. Real image parts still produce the model's patch token. No downloaded files are overwritten. Recheck the tokenizer and the template when changing model revisions.
+
+Run `scripts/test-vllm --muse` with the pinned Muse tokenizer present for the offline parser, prompt and grammar regression tests.
 
 ## Profiles
 

@@ -5,6 +5,35 @@ import os
 import sys
 from pathlib import Path
 
+
+def muse_template(model):
+    path = model / "chat_template.jinja"
+    if hashlib.sha256(path.read_bytes()).hexdigest() != "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3":
+        raise RuntimeError("Unrecognized Muse chat template")
+    tokens = json.loads((model / "tokenizer.json").read_bytes())["added_tokens"]
+    special = {t["content"]: 1 for t in tokens if t["special"]}
+    if len(special) != 2048 or not all(s.startswith("<|") and s.endswith("|>") for s in special):
+        raise RuntimeError("Unrecognized Muse control tokens")
+    text = path.read_text()
+    start = text.index("{#- Neutralise")
+    end = text.index("{%- macro esc_header", start)
+    escape = """{%- set controls = CONTROL_TOKENS -%}
+{%- macro esc(value) -%}
+    {%- for part in (value | string).split('<|') -%}
+        {%- if not loop.first -%}
+            {%- set name, close, tail = part.partition('|>') -%}
+            {{- '< |' if close and ('<|' ~ name ~ close) in controls else '<|' -}}
+        {%- endif -%}
+        {{- part -}}
+    {%- endfor -%}
+{%- endmacro -%}
+"""
+    return text[:start] + escape.replace("CONTROL_TOKENS", json.dumps(special)) + text[end:]
+
+
+if "/roko_muse.py" in sys.argv:
+    Path("/tmp/roko_muse.jinja").write_text(muse_template(Path("/model")))
+
 source = Path("/usr/local/lib/python3.14/dist-packages/vllm/model_executor/models/qwen3_dflash.py")
 if "--speculative-config" in sys.argv:
     if hashlib.sha256(source.read_bytes()).hexdigest() != "8cff4123ac382a50f901439aaf8bfd3235e6cfa67976342a1ea573cf4cf2c49b":

@@ -44,6 +44,14 @@ assert "--no-enable-log-requests" in args
 if "--offload-group-size" in args:
     assert any("pinned_max_round_threshold_mb:1" in arg for arg in args)
 model = args[args.index("--served-model-name") + 1]
+if model == "muse":
+    assert args[args.index("--tool-call-parser") + 1] == "roko_muse"
+    assert args[args.index("--reasoning-parser") + 1] == "muse"
+    assert args[args.index("--tool-parser-plugin") + 1] == "/roko_muse.py"
+    assert any(a.endswith(":/roko_muse.py:ro") for a in args)
+    assert args[args.index("--chat-template") + 1] == "/tmp/roko_muse.jinja"
+else:
+    assert "--tool-parser-plugin" not in args
 limit = int(args[args.index("--max-model-len") + 1])
 sock_dir = next(a.split(":")[0] for a in args if a.endswith(":/sockets:rw"))
 running = root / ("awake-" + model)
