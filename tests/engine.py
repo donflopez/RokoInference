@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import signal
+import socketserver
+import sys
+import time
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+root = Path(os.environ["FIXTURE"])
+args = sys.argv[1:]
+tool = Path(sys.argv[0]).name
+if tool == "hf":
+    command, name, revision, sha, local, path = args
+    dest = Path(path)
+    assert (command, revision, local) == ("download", "--revision", "--local-dir")
+    assert dest == root / "weights" / name / sha and len(sha) == 40
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "config.json").write_text("{}")
+    (dest / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "a.safetensors"}}))
+    (dest / "a.safetensors").write_bytes(b"fixture")
+    with (root / "fetched").open("a") as log:
+        print(name, sha, file=log)
+    sys.exit()
+if tool == "nvidia-smi":
+    print(1300 if list(root.glob("awake-*")) else 24000)
+    sys.exit()
+if tool == "findmnt":
+    print("/dev/mock")
+    sys.exit()
+if tool == "lsblk":
+    print("disk" if (root / "unprotected").exists() else "crypt")
+    sys.exit()
+if args[:2] == ["container", "exists"]:
+    sys.exit(1)
+if args[:2] == ["image", "exists"]:
+    sys.exit(0)
+assert args[0] == "run"
+assert args[args.index("--network") + 1] == "none"
+assert "--pull=never" in args and "--log-driver=none" in args
+assert "--no-enable-log-requests" in args
+model = args[args.index("--served-model-name") + 1]
+limit = int(args[args.index("--max-model-len") + 1])
+sock_dir = next(a.split(":")[0] for a in args if a.endswith(":/sockets:rw"))
+running = root / ("awake-" + model)
+if "--enable-sleep-mode" in args:
+    if (root / "unprotected").exists():
+        assert "--kv-offloading-size" in args and "--kv-transfer-config" not in args
+        assert not any(a.endswith(":/kv:rw") for a in args)
+    else:
+        opts = json.loads(args[args.index("--kv-transfer-config") + 1])
+        assert opts["kv_connector_extra_config"]["secondary_tiers"][0]["type"] == "PrivateNVMe"
+with (root / "starts").open("a") as log:
+    print(model, limit, "--enable-sleep-mode" in args, file=log)
+if (root / "oom").exists():
+    (root / "oom").unlink()
+    sys.exit("CUDA out of memory")
+running.touch()
+signal.signal(signal.SIGTERM, lambda *_: (running.unlink(missing_ok=True), sys.exit(0)))
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data, status=200):
+        raw = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self.reply({"data": [{"id": model, "max_model_len": limit}]})
+        else:
+            self.reply({})
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path.startswith("/sleep?"):
+            assert "reset_connector=false" in self.path
+            running.unlink()
+            return self.reply({"status": "sleeping"})
+        if self.path == "/wake_up":
+            running.touch()
+            return self.reply({"status": "awake"})
+        if self.path == "/tokenize":
+            return self.reply({"count": 170000 if b"promote" in body else 3000})
+        assert self.path == "/v1/chat/completions"
+        assert running.exists()
+        assert self.headers.get("Authorization") is None
+        if b"overflow" in body and limit == 131072:
+            return self.reply({"error": "maximum context length"}, 400)
+        if b"malformed" in body:
+            return self.reply({"error": "invalid tool"}, 400)
+        if b"benchmark" in body[:128]:
+            data = b"data: ok\n\n"
+        else:
+            data = b"data: " + hashlib.sha256(body).hexdigest().encode() + b"\n\n"
+        end = b"data: [DONE]\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(data) + len(end)))
+        self.end_headers()
+        self.wfile.write(data)
+        if b"hold" in body[:512]:
+            for _ in range(400):
+                if (root / "resume").exists():
+                    break
+                time.sleep(0.02)
+        self.wfile.write(end)
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+with Server(str(Path(sock_dir) / "engine.sock"), Handler) as server:
+    server.serve_forever()

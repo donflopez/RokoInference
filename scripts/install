@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+bin="$HOME/.local/bin"
+units="$HOME/.config/systemd/user"
+if systemctl --user is-active --quiet roko-llm.service; then
+    echo "Stop the idle roko-llm.service before installing." >&2
+    exit 1
+fi
+cargo build --release --locked
+src="${CARGO_TARGET_DIR:-target}/release/roko-inference"
+"$src" init
+mkdir -p "$bin" "$units"
+backup="$HOME/.local/state/roko-inference/$(date +%Y%m%d-%H%M%S)-$$"
+install -dm700 "$backup"
+for file in "$bin/roko-inference" "$bin/roko-llm" "$units/roko-llm.service"; do
+    if [[ -e "$file" || -L "$file" ]]; then cp -a "$file" "$backup/"; fi
+done
+install -m700 "$src" "$bin/roko-inference.next"
+mv -T "$bin/roko-inference.next" "$bin/roko-inference"
+ln -s roko-inference "$bin/roko-llm.next"
+mv -T "$bin/roko-llm.next" "$bin/roko-llm"
+install -m600 packaging/roko-llm.service "$units/roko-llm.service.next"
+mv -T "$units/roko-llm.service.next" "$units/roko-llm.service"
+systemctl --user daemon-reload
+printf 'Installed the binary, CLI and user unit. Previous files are in %s\n' "$backup"

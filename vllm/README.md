@@ -1,0 +1,30 @@
+# Reusing the vLLM runtime
+
+This directory travels with RokoInference. [engine.json](engine.json) identifies the [official vLLM container](https://docs.vllm.ai/en/latest/deployment/docker/) by OCI manifest digest, local image ID and source revision. [profiles.json](profiles.json) pins the target and draft model revisions. [The Rust launcher](../src/vllm.rs) runs the verified local image ID with `--pull=never`, no container network, read-only model mounts and a private Unix socket. The model server and its administrative endpoints never bind to a host TCP port.
+
+Both Python modules run inside the pinned container. The Rust build embeds them and writes private copies under the runtime directory when the service starts. The host serving path uses Rust, Podman and the NVIDIA driver tools. No host vLLM or Python environment is needed to serve preinstalled assets.
+
+## Components
+
+- [roko_kv.py](roko_kv.py) extends vLLM's [filesystem secondary tier](https://docs.vllm.ai/en/stable/api/vllm/v1/kv_offload/tiering/fs/manager/). It uses the [tiering connector](https://docs.vllm.ai/en/latest/api/vllm/v1/kv_offload/tiering/spec/) to pass blocks through RAM and keeps a bounded disk cache per profile. The largest full-window RAM budget is 8 GiB. The five disk budgets total 48 GiB of block payload plus metadata. New writes stop when they would drop available filesystem space below 64 GiB.
+- [draft-start.py](draft-start.py) validates the pinned source files and applies memory and DFlash changes inside each disposable container. The Muse assistant shares vocabulary weights with the target. Its external store retains the complete sliding window needed by the loader. The Marlin change avoids a large temporary allocation when loading quantized weights. The adapter does not modify the base image or model files.
+- The switcher uses [level-one sleep](https://docs.vllm.ai/en/latest/features/sleep_mode/) and keeps the offload connector alive. A later engine process can recover matching blocks from its profile's disk directory. Linux can satisfy filesystem reads from RAM.
+
+Treat KV blocks as sensitive data. The launcher enables the disk tier only on a private directory where the mounted block device reports type `crypt`. Other layouts, including unrecognized encrypted volumes, fall back to RAM. The cache contains tensors and layout metadata. The service does not store prompt or response transcripts. Keep the runtime, build cache, KV directory and local key out of version control.
+
+## Profiles
+
+Copy [profiles.json](profiles.json) outside the checkout and set `ROKO_PROFILES` to its absolute path. Treat the file as trusted service configuration. The keys are CLI aliases. Each model has a unique API `id`. The `weights` and optional `draft` paths are relative to `ROKO_MODEL_ROOT`. The bundled fetch command expects `owner/model/40-character-commit`. Use a new revision path when changing weights, tokenizer files or templates.
+
+The argument list expands `@id` to the API model name and `@window` to the selected maximum length and window flags. `full` is required. `fast` is the ordinary profile for shorter prompts. `fallback` is an optional GPU-only ordinary profile. A full request always keeps its requested maximum. `ram_gib`, `disk_gib`, `floor_gib` and `gpu_min_mib` control offload budgets and startup checks. `checkpoint` controls optional sliding-window retention. Use the pinned adapter only for the model families covered by the tests.
+
+The storage namespace includes the image ID, absolute model paths and effective model flags, followed by vLLM's cache layout and content hashes. Moving the models to a different absolute path can cause a cold cache. Never share a writable cache directory between unrelated deployments. Eviction is least-recently-used within a running process. On restart the budget reconstructs its order using file modification times. Salt rotation, eviction, profile changes or history compaction may require fresh prefill.
+
+## Updating the pin
+
+1. Choose a compatible upstream OCI manifest and record its image ID, source commit and Python module location in `engine.json`.
+2. Review the startup transformations and external tier interface against that exact image. Recheck the source hashes after reviewing each change. The adapter refuses unexpected source files.
+3. Rebuild and run `roko-inference fetch image`, then `scripts/test-vllm`. This uses a disposable, network-disabled container with synthetic inputs. The missing-file and low-space cases intentionally generate I/O failures.
+4. On an idle GPU, exercise all configured profiles, tokenization, sleep and wake. Send two synthetic requests sharing an identical prefix and session salt but different suffixes, unloading and reloading the engine between them. Check answers and the NVMe token counter. Repeat with a different salt and verify zero reuse.
+
+The vLLM extension interface is experimental. Keep the upstream image pin, Python adapters and tests in the same revision. Check the model providers' licensing and access terms before distributing any model files.

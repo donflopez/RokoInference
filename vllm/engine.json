@@ -1,0 +1,6 @@
+{
+  "image": "5a4e438e46bc44bade8094262a0a877029d4b197fb865682e8db890ab9baa33e",
+  "source": "docker.io/vllm/vllm-openai@sha256:f0c97be473128998c07e70b85dc8afb30dd36654637087d7900a3d96908faabf",
+  "revision": "5abeebdb5b181f4c625f00d58ae0cabb58c179d0",
+  "plugin": "/usr/local/lib/python3.14/dist-packages/roko_kv.py"
+}

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+image=$(python3 -c 'import json; print(json.load(open("vllm/engine.json"))["image"])')
+podman run --rm --pull=never --network none --tmpfs /draft:rw,mode=0700,size=64k --user 0:0 --umask=0077 --cap-drop all --security-opt=no-new-privileges \
+    -e VLLM_NO_USAGE_STATS=1 -e HF_HUB_OFFLINE=1 -e DO_NOT_TRACK=1 -e PYTHONDONTWRITEBYTECODE=1 \
+    -v "$PWD/vllm:/extensions:ro" --entrypoint /bin/bash "$image" \
+    -ec 'python3 /extensions/test_tier.py && python3 /extensions/test_adapter.py'

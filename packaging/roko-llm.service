@@ -1,0 +1,16 @@
+[Unit]
+Description=RokoInference private local model switcher
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/roko-inference serve
+Environment=ROKO_LLM_IDLE_SECONDS=900
+EnvironmentFile=-%h/.config/roko-inference/environment
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=90
+UMask=0077
+
+[Install]
+WantedBy=default.target

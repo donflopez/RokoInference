@@ -1,0 +1,295 @@
+use crate::Result;
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, HashSet},
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+
+pub type Profiles = BTreeMap<String, Model>;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Image {
+    pub image: String,
+    pub source: String,
+    pub revision: String,
+    pub plugin: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    pub id: String,
+    pub weights: String,
+    pub draft: Option<String>,
+    #[serde(default)]
+    pub patch: bool,
+    pub gpu_min_mib: u64,
+    pub checkpoint: Option<u64>,
+    pub fast: Option<Window>,
+    pub full: Window,
+    pub fallback: Option<Window>,
+    pub args: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Window {
+    pub context: u64,
+    #[serde(default)]
+    pub ram_gib: u64,
+    #[serde(default)]
+    pub disk_gib: u64,
+    #[serde(default)]
+    pub floor_gib: u64,
+    pub args: Vec<String>,
+}
+impl Model {
+    pub fn windows(&self) -> impl Iterator<Item = (&'static str, &Window)> {
+        self.fast
+            .iter()
+            .map(|f| ("fast", f))
+            .chain([("full", &self.full)])
+    }
+    pub fn window(&self, full: bool, sleep: bool) -> (&'static str, &Window) {
+        if full || self.fast.is_none() {
+            return ("full", &self.full);
+        }
+        (
+            "fast",
+            if sleep { None } else { self.fallback.as_ref() }
+                .or(self.fast.as_ref())
+                .unwrap(),
+        )
+    }
+    pub fn flags(&self, w: &Window) -> Vec<String> {
+        let mut result = Vec::new();
+        for arg in &self.args {
+            match arg.as_str() {
+                "@id" => result.push(self.id.clone()),
+                "@window" => {
+                    result.extend(["--max-model-len".into(), w.context.to_string()]);
+                    result.extend_from_slice(&w.args);
+                }
+                _ => result.push(arg.clone()),
+            }
+        }
+        result
+    }
+}
+
+pub struct Config {
+    pub home: PathBuf,
+    pub runtime: PathBuf,
+    pub weights: PathBuf,
+    pub cache: PathBuf,
+    pub kv: PathBuf,
+    pub profiles: Profiles,
+    pub image: Image,
+    pub idle: Duration,
+    pub port: u16,
+}
+fn path(k: &str, default: PathBuf) -> PathBuf {
+    env::var_os(k).map(PathBuf::from).unwrap_or(default)
+}
+fn number(k: &str, default: u64) -> Result<u64> {
+    Ok(match env::var(k) {
+        Ok(s) => s.parse()?,
+        Err(_) => default,
+    })
+}
+fn simple(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+fn validate(profiles: &Profiles) -> Result<()> {
+    let mut ids = HashSet::new();
+    if profiles.is_empty() {
+        return Err("no model profiles".into());
+    }
+    for (name, m) in profiles {
+        if !simple(name)
+            || !simple(&m.id)
+            || !ids.insert(&m.id)
+            || m.args.iter().filter(|s| s.as_str() == "@window").count() != 1
+            || m.args.iter().filter(|s| s.as_str() == "@id").count() != 1
+            || m.windows().any(|(_, w)| {
+                w.context == 0
+                    || w.context > m.full.context
+                    || w.ram_gib == 0
+                    || w.ram_gib > 512
+                    || w.disk_gib > 16384
+                    || w.floor_gib < w.ram_gib
+            })
+            || std::iter::once(&m.weights).chain(m.draft.iter()).any(|s| {
+                s.is_empty()
+                    || s.contains(':')
+                    || !Path::new(s)
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_)))
+            })
+        {
+            return Err(format!("invalid profile {name}").into());
+        }
+    }
+    Ok(())
+}
+impl Config {
+    pub fn read() -> Result<Self> {
+        let base = PathBuf::from(env::var_os("HOME").ok_or("missing HOME")?);
+        let uid = fs::metadata(&base)?.uid();
+        let runtime = path("XDG_RUNTIME_DIR", PathBuf::from(format!("/run/user/{uid}")));
+        let profiles = match env::var_os("ROKO_PROFILES") {
+            Some(file) => serde_json::from_slice(&fs::read(file)?)?,
+            None => serde_json::from_str(include_str!("../vllm/profiles.json"))?,
+        };
+        validate(&profiles)?;
+        let port = number("ROKO_LLM_PORT", 18001)?.try_into()?;
+        if port == 0 {
+            return Err("invalid port".into());
+        }
+        Ok(Self {
+            home: path("ROKO_INFERENCE_HOME", base.join(".local/share/roko-vllm")),
+            runtime: path("ROKO_INFERENCE_RUNTIME", runtime.join("roko-vllm")),
+            weights: path("ROKO_MODEL_ROOT", base.join("models/vllm")),
+            cache: path("ROKO_BUILD_CACHE", base.join(".cache/roko-vllm")),
+            kv: path("ROKO_KV_ROOT", base.join(".cache/roko-vllm-kv")),
+            profiles,
+            port,
+            idle: Duration::from_secs(number("ROKO_LLM_IDLE_SECONDS", 900)?.min(31536000)),
+            image: serde_json::from_str(include_str!("../vllm/engine.json"))?,
+        })
+    }
+    pub fn control(&self) -> PathBuf {
+        self.runtime.join("control.sock")
+    }
+    pub fn socket(&self, name: &str) -> PathBuf {
+        self.runtime.join(name).join("engine.sock")
+    }
+    pub fn key(&self) -> PathBuf {
+        self.home.join("local.key")
+    }
+    pub fn init(&self) -> Result<()> {
+        private_dir(&self.home)?;
+        let mut data = [0; 32];
+        getrandom::fill(&mut data).map_err(|_| "random source unavailable")?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.key())
+        {
+            Ok(mut file) => {
+                for b in data {
+                    write!(file, "{b:02x}")?
+                }
+                file.sync_all()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.auth()?;
+        println!("Local key ready at {}", self.key().display());
+        Ok(())
+    }
+    pub fn auth(&self) -> Result<Vec<u8>> {
+        let meta = fs::symlink_metadata(self.key())?;
+        if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() > 4096 {
+            return Err("expected a private regular local.key".into());
+        }
+        let key = fs::read_to_string(self.key())?;
+        let key = key.trim();
+        if key.len() < 32 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid local.key".into());
+        }
+        Ok(format!("Bearer {key}").into_bytes())
+    }
+    pub fn prepare(&self) -> Result<File> {
+        private_dir(&self.runtime)?;
+        let lock = File::open(&self.runtime)?;
+        lock.try_lock()
+            .map_err(|_| "another instance owns the runtime directory")?;
+        private_dir(&self.cache)?;
+        for (name, bytes) in [
+            (
+                "draft-start.py",
+                include_bytes!("../vllm/draft-start.py").as_slice(),
+            ),
+            (
+                "roko_kv.py",
+                include_bytes!("../vllm/roko_kv.py").as_slice(),
+            ),
+        ] {
+            let tmp = self.runtime.join(format!("{name}.{}", std::process::id()));
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(bytes)?;
+            fs::rename(tmp, self.runtime.join(name))?;
+        }
+        Ok(lock)
+    }
+}
+pub fn private_dir(dir: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!("expected a private directory at {}", dir.display()).into());
+    }
+    Ok(())
+}
+pub fn remove_socket(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => fs::remove_file(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err("refusing to replace a non-socket".into()),
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn distinct_reusable_models() {
+        let mut models: Profiles =
+            serde_json::from_str(include_str!("../vllm/profiles.json")).unwrap();
+        validate(&models).unwrap();
+        assert_eq!(
+            models
+                .values()
+                .flat_map(|m| m.windows())
+                .map(|(_, w)| w.disk_gib)
+                .sum::<u64>(),
+            48
+        );
+        assert_eq!(models["muse"].window(false, false).1.context, 262144);
+        assert_eq!(models["nemotron"].window(false, true).0, "full");
+        assert_eq!(models["main"].id, "qwen");
+        models.get_mut("main").unwrap().id = "nemotron".into();
+        assert!(validate(&models).is_err());
+    }
+    #[test]
+    fn bad_paths_and_unsafe_modes_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preserve");
+        fs::write(&file, b"test").unwrap();
+        assert!(remove_socket(&file).is_err());
+        let link = dir.path().join("runtime");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        let mut models: Profiles =
+            serde_json::from_str(include_str!("../vllm/profiles.json")).unwrap();
+        models.get_mut("muse").unwrap().weights = "../outside".into();
+        assert!(validate(&models).is_err());
+        assert!(!simple("../bad"));
+    }
+}
