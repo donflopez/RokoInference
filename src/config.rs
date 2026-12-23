@@ -27,6 +27,8 @@ pub struct Model {
     pub draft: Option<String>,
     #[serde(default)]
     pub patch: bool,
+    #[serde(default)]
+    pub prefer_fast: bool,
     pub gpu_min_mib: u64,
     pub checkpoint: Option<u64>,
     pub fast: Option<Window>,
@@ -145,6 +147,7 @@ fn validate(profiles: &Profiles) -> Result<()> {
         if !simple(name)
             || !simple(&m.id)
             || !ids.insert(&m.id)
+            || (m.prefer_fast && m.fast.as_ref().is_none_or(|w| w.context >= m.full.context))
             || m.args.iter().filter(|s| s.as_str() == "@window").count() != 1
             || m.args.iter().filter(|s| s.as_str() == "@id").count() != 1
             || m.windows().any(|(_, w)| {
@@ -333,7 +336,19 @@ mod tests {
         );
         assert_eq!(models["muse"].window(false, false).1.context, 262144);
         assert_eq!(models["nemotron"].window(false, true).0, "full");
-        assert_eq!(models["main"].id, "qwen");
+        let qwen = &models["main"];
+        assert_eq!(qwen.id, "qwen");
+        assert!(qwen.prefer_fast);
+        assert_eq!(qwen.full.context, 262144);
+        let fast = qwen.window(false, true).1;
+        assert_eq!(fast.context, 131072);
+        assert!(
+            !qwen
+                .flags(fast)
+                .iter()
+                .any(|a| a == "--enforce-eager" || a.starts_with("--offload-"))
+        );
+        assert_eq!(qwen.window(false, false).1.context, 65536);
         models.get_mut("main").unwrap().id = "nemotron".into();
         assert!(validate(&models).is_err());
     }

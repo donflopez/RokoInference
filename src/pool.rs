@@ -6,6 +6,21 @@ use crate::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WindowChoice {
+    Any,
+    Fast,
+    Full,
+}
+impl WindowChoice {
+    pub fn minimum(full: bool) -> Self {
+        if full { Self::Full } else { Self::Any }
+    }
+    pub fn accepts(self, full: bool) -> bool {
+        self == Self::Any || (self == Self::Full) == full
+    }
+}
+
 #[derive(Default)]
 pub struct Pool {
     pub engine: Option<Engine>,
@@ -115,7 +130,7 @@ impl Pool {
                 && !ordinary
                 && self.parked.is_none()
                 && available() >= c.profiles[name].full.floor_gib;
-            return self.ensure(c, name, full).await;
+            return self.ensure(c, name, WindowChoice::minimum(full)).await;
         }
         self.prune();
         if !self.engine.as_ref().is_some_and(can_park) {
@@ -132,7 +147,9 @@ impl Pool {
                 .ensure(
                     c,
                     name,
-                    c.warm_full && available() >= c.profiles[name].full.floor_gib,
+                    WindowChoice::minimum(
+                        c.warm_full && available() >= c.profiles[name].full.floor_gib,
+                    ),
                 )
                 .await;
         }
@@ -144,20 +161,20 @@ impl Pool {
                 Ok(())
             }
             Err(err) => {
-                self.ensure(c, &restore, false).await?;
+                self.ensure(c, &restore, WindowChoice::Any).await?;
                 Err(err)
             }
         }
     }
-    pub fn matches(&self, c: &Config, name: &str, full: bool) -> bool {
+    pub fn matches(&self, c: &Config, name: &str, choice: WindowChoice) -> bool {
         self.engine.as_ref().is_some_and(|e| {
-            e.name == name && (!full || e.context >= c.profiles[name].full.context)
+            e.name == name && choice.accepts(e.context >= c.profiles[name].full.context)
         })
     }
-    pub async fn ensure(&mut self, c: &Config, name: &str, full: bool) -> Result<()> {
+    pub async fn ensure(&mut self, c: &Config, name: &str, choice: WindowChoice) -> Result<()> {
         let started = Instant::now();
         self.prune();
-        if self.matches(c, name, full) {
+        if self.matches(c, name, choice) {
             return Ok(());
         }
         let keep_primary =
@@ -167,19 +184,14 @@ impl Pool {
         }) {
             release(&mut self.engine).await?
         }
-        if self
-            .parked
-            .as_ref()
-            .is_some_and(|e| e.name == name && full && e.context < c.profiles[name].full.context)
-        {
+        if self.parked.as_ref().is_some_and(|e| {
+            e.name == name && !choice.accepts(e.context >= c.profiles[name].full.context)
+        }) {
             self.trim().await?;
         }
+        let full = choice == WindowChoice::Full;
         let m = &c.profiles[name];
-        let target = if self
-            .parked
-            .as_ref()
-            .is_some_and(|e| e.name == name && (!full || e.context >= m.full.context))
-        {
+        let target = if self.parked.as_ref().is_some_and(|e| e.name == name) {
             self.parked.take()
         } else {
             None

@@ -126,6 +126,39 @@ def body(text, model="muse"):
                        "tools": [{"type": "function"}]}).encode()
 
 
+def adaptive_qwen(f):
+    fast = profiles["main"]["fast"]["context"]
+    full = profiles["main"]["full"]["context"]
+    image = json.loads(body("", "qwen"))
+    image["max_tokens"] = 16384
+    image["messages"][0]["content"] = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A"*1333336}}
+    ]
+    f.send(json.dumps(image).encode())
+    assert f.ctl()["context"] == fast and (f.root / "counted_image").exists()
+    f.send(body("promote"*22000, "qwen"))
+    assert f.ctl()["context"] == full
+    f.send(body("promote"*22000, "qwen"))
+    assert f.ctl()["context"] == full
+    f.send(body("short again", "qwen"))
+    assert f.ctl()["context"] == fast
+    f.send(body("overflow", "qwen"))
+    assert f.ctl()["context"] == full
+    budget = json.loads(body("large explicit budget", "qwen"))
+    budget["max_completion_tokens"] = fast
+    f.send(json.dumps(budget).encode())
+    assert f.ctl()["context"] == full
+    f.send(body("short", "qwen"))
+    assert f.ctl()["context"] == fast
+    run = subprocess.run([sys.executable, "-I", str(repo / "tests/live.py"), "--qwen-speed"],
+                         env=f.env, check=True, capture_output=True, text=True, timeout=12)
+    results = [json.loads(line) for line in run.stdout.splitlines()]
+    assert [row["prompt"] for row in results] == [100, 41250, 41250]
+    assert all(row["tokens"] == 128 and row["context"] == fast for row in results)
+    f.ctl("unload")
+    print("PASS Qwen image-aware counting, explicit output limits, long-context retry and return to GPU")
+
+
 def test(f):
     f.send(b"{}", 403, headers={})
     f.send(b"{}", 403, headers={**f.auth, "Origin": "null"})
@@ -196,6 +229,7 @@ def test(f):
     assert f.ctl("clear-cache")["bytes"] == 4096 and not block.exists() and keep.exists()
     assert len((f.root / "starts").read_text().splitlines()) == 8 + (not warm) + (not idle_warm)
     print("PASS RAM-only storage fallback, purge scope and sleeping engine reuse")
+    adaptive_qwen(f)
 
 
 def warm_test(f):

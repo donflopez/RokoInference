@@ -105,11 +105,14 @@ class Handler(BaseHTTPRequestHandler):
             running.touch()
             return self.reply({"status": "awake"})
         if self.path == "/tokenize":
+            if b"image_url" in body:
+                assert b"data:image/png;base64," in body and json.loads(body)["tools"]
+                (root / "counted_image").touch()
             return self.reply({"count": 170000 if b"promote" in body else 3000})
         assert self.path == "/v1/chat/completions"
         assert running.exists()
         assert self.headers.get("Authorization") is None
-        if b"overflow" in body and limit == 131072:
+        if b"overflow" in body and limit <= 131072:
             return self.reply({"error": "maximum context length"}, 400)
         if b"malformed" in body:
             return self.reply({"error": "invalid tool"}, 400)
@@ -117,6 +120,14 @@ class Handler(BaseHTTPRequestHandler):
             code = json.loads(body)["messages"][1]["content"].split("The code is ")[1][:6]
             event = {"choices": [{"delta": {"content": code}}], "usage": {"prompt_tokens": 500}}
             data = b"data: " + json.dumps(event).encode() + b"\n\n"
+        elif b"The following is padding." in body:
+            value = json.loads(body)
+            assert model == "qwen" and value["min_tokens"] == value["max_tokens"] == 128
+            count = value["messages"][0]["content"].count(" blue")
+            event = {"choices": [{"delta": {"content": "x"}}]}
+            usage = {"usage": {"prompt_tokens": count, "completion_tokens": 128}}
+            data = (b"data: " + json.dumps(event).encode() + b"\n\n") * 128
+            data += b"data: " + json.dumps(usage).encode() + b"\n\n"
         elif b"benchmark" in body[:128]:
             data = b"data: ok\n\n"
         else:

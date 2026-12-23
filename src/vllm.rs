@@ -361,6 +361,10 @@ impl Engine {
                 if line.contains("CUDA out of memory") {
                     seen.store(true, Ordering::Relaxed)
                 }
+                if !reported && line.contains("GiB KV cache is needed") {
+                    eprintln!("Engine {label} needs more GPU KV memory for this window");
+                    reported = true;
+                }
                 if !reported
                     && let Some(kind) = [
                         "CUDA out of memory",

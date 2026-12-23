@@ -93,10 +93,11 @@
   },
   "main": {
     "id": "qwen",
+    "prefer_fast": true,
     "weights": "RedHatAI/Qwen3.8-27B-INT4/23af0959d2c3a48290e57392f450dfcdce98246f",
     "gpu_min_mib": 21200,
     "fast": {
-      "context": 65536,
+      "context": 131072,
       "ram_gib": 2,
       "disk_gib": 4,
       "floor_gib": 11,
@@ -104,7 +105,7 @@
         "--kv-cache-dtype",
         "int4_per_token_head",
         "--kv-cache-memory-bytes",
-        "1811939328"
+        "2818572288"
       ]
     },
     "full": {
@@ -128,9 +129,9 @@
       "context": 65536,
       "args": [
         "--kv-cache-dtype",
-        "int8_per_token_head",
+        "int4_per_token_head",
         "--kv-cache-memory-bytes",
-        "2785017856"
+        "1811939328"
       ]
     },
     "args": [

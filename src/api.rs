@@ -1,6 +1,7 @@
 use crate::{
     Result,
-    config::{Config, remove_socket},
+    config::{Config, Model, remove_socket},
+    pool::WindowChoice,
     scheduler::{Admin, Lease, Scheduler},
 };
 use axum::serve::ListenerExt;
@@ -120,16 +121,21 @@ async fn public(State(api): State<Api>, req: Request) -> Response {
     if !prompt.stream || !prompt.messages.get().starts_with('[') {
         return error(StatusCode::BAD_REQUEST, "expected streaming chat messages");
     }
-    let mut full = model.fast.is_none() || body.len() > 1_250_000;
+    let reserve = prompt
+        .max_completion_tokens
+        .or(prompt.max_tokens)
+        .unwrap_or(8192)
+        .saturating_add(4096);
+    let mut choice = WindowChoice::minimum(model.fast.as_ref().is_none_or(|w| w.context < reserve));
     let mut priority = false;
     loop {
-        let lease = match api.scheduler.acquire(name, full, priority).await {
+        let lease = match api.scheduler.acquire(name, choice, priority).await {
             Ok(lease) => lease,
             Err(reason) => return error(StatusCode::SERVICE_UNAVAILABLE, reason),
         };
-        let can_expand = !full && lease.context < model.full.context;
-        if can_expand && needs_full(&prompt, body.len(), &lease).await {
-            full = true;
+        if let Some(next) = select_window(model, choice, &lease, &prompt, body.len(), reserve).await
+        {
+            choice = next;
             priority = true;
             continue;
         }
@@ -144,10 +150,10 @@ async fn public(State(api): State<Api>, req: Request) -> Response {
         let Ok(r) = response else {
             return error(StatusCode::BAD_GATEWAY, "inference interrupted");
         };
-        if can_expand && r.status() == StatusCode::BAD_REQUEST {
+        if lease.context < model.full.context && r.status() == StatusCode::BAD_REQUEST {
             let data = r.bytes().await.unwrap_or_default();
             if length_error(&data) {
-                full = true;
+                choice = WindowChoice::Full;
                 priority = true;
                 continue;
             }
@@ -184,30 +190,57 @@ fn stream(response: reqwest::Response, lease: Lease) -> Response {
     });
     (status, headers, Body::from_stream(chunks)).into_response()
 }
-async fn needs_full(prompt: &Prompt<'_>, len: usize, lease: &Lease) -> bool {
-    let reserve = prompt
-        .max_completion_tokens
-        .or(prompt.max_tokens)
-        .unwrap_or(8192)
-        .saturating_add(4096);
-    let fits = |tokens: u64| tokens.saturating_add(reserve) <= lease.context;
-    if fits(len as u64) && prompt.messages.get().matches("\"role\"").take(200).count() < 200 {
-        return false;
+async fn select_window(
+    model: &Model,
+    choice: WindowChoice,
+    lease: &Lease,
+    prompt: &Prompt<'_>,
+    len: usize,
+    reserve: u64,
+) -> Option<WindowChoice> {
+    let fast = model.fast.as_ref()?;
+    if lease.context < model.full.context {
+        if choice == WindowChoice::Fast && lease.context >= fast.context {
+            return None;
+        }
+        let fits = fits_window(prompt, len, lease, lease.context, reserve).await?;
+        return (!fits).then_some(WindowChoice::Full);
     }
-    let req = lease
+    if choice == WindowChoice::Any
+        && model.prefer_fast
+        && fits_window(prompt, len, lease, fast.context, reserve).await?
+    {
+        return Some(WindowChoice::Fast);
+    }
+    None
+}
+async fn fits_window(
+    prompt: &Prompt<'_>,
+    len: usize,
+    lease: &Lease,
+    context: u64,
+    reserve: u64,
+) -> Option<bool> {
+    let fits = |tokens: u64| tokens.saturating_add(reserve) <= context;
+    if fits(len as u64)
+        && !prompt.messages.get().contains("image_url")
+        && prompt.messages.get().matches("\"role\"").take(200).count() < 200
+    {
+        return Some(true);
+    }
+    let response = lease
         .client
         .post("http://localhost/tokenize")
         .timeout(Duration::from_secs(30))
-        .json(prompt);
-    let Ok(r) = req.send().await else { return true };
-    if !r.status().is_success() {
-        return true;
-    }
-    !r.json::<Value>()
+        .json(prompt)
+        .send()
         .await
-        .ok()
-        .and_then(|j| j["count"].as_u64())
-        .is_some_and(fits)
+        .ok()?;
+    if !response.status().is_success() {
+        return length_error(&response.bytes().await.ok()?).then_some(false);
+    }
+    let data = response.json::<Value>().await.ok()?;
+    data["count"].as_u64().map(fits)
 }
 async fn control(State(s): State<Arc<Scheduler>>, req: Request) -> Response {
     let path = req.uri().path();

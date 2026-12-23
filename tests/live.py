@@ -84,6 +84,40 @@ def control(target=None, allow_active=False):
         client.close()
 
 
+def qwen_speed(token):
+    salt = secrets.token_hex(32)
+    for padding in (100, 41250, 41250):
+        before = control(allow_active=True)
+        if before["busy"] or before["queued"]:
+            raise RuntimeError("Wait for an idle engine")
+        text = "The following is padding." + " blue" * padding
+        text += "\nWrite a long Python implementation of a CSV parser with tests. Start your code now."
+        request = {
+            "model": "qwen", "stream": True, "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": False}, "cache_salt": salt,
+            "temperature": 0, "max_tokens": 128, "min_tokens": 128, "ignore_eos": True,
+            "messages": [{"role": "user", "content": text}],
+        }
+        start = time.monotonic()
+        times, usage = [], {}
+        for event in stream(request, token):
+            usage = event.get("usage") or usage
+            for choice in event.get("choices", []):
+                if any(choice["delta"].get(k) for k in ("content", "reasoning", "reasoning_content")):
+                    times.append(time.monotonic())
+        after = control(allow_active=True)
+        if after["model"] != "main" or after["busy"] or after["queued"]:
+            raise RuntimeError("Another request interrupted the benchmark")
+        if len(times) < 2 or usage.get("completion_tokens") != 128:
+            raise RuntimeError("Expected 128 generated tokens in a streaming response")
+        print(json.dumps({
+            "context": after["context"], "prompt": usage["prompt_tokens"],
+            "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+            "first_s": round(times[0] - start, 3), "total_s": round(time.monotonic() - start, 3),
+            "tokens": usage["completion_tokens"], "tps": round(127 / (times[-1] - times[0]), 2),
+        }), flush=True)
+
+
 def switches(token, rounds):
     initial = control()
     pair = [initial["parked"], initial["model"]]
@@ -114,11 +148,17 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("model", nargs="?", help="API model ID")
     mode.add_argument("--switches", type=int, metavar="ROUNDS", help="Benchmark both warm models in each direction")
+    mode.add_argument("--qwen-speed", action="store_true", help="Measure short, 41K and cached Qwen decoding")
     mode.add_argument("--coding", action="store_true", help="Run the Muse coding fixtures through the local API")
     parser.add_argument("--pause", action="store_true", help="Wait for a manual engine reload after the first request")
     args = parser.parse_args()
     home = Path(os.getenv("ROKO_INFERENCE_HOME", Path.home() / ".local/share/roko-vllm"))
     token = (home / "local.key").read_text().strip()
+    if args.qwen_speed:
+        if args.pause:
+            parser.error("--qwen-speed cannot be paused")
+        qwen_speed(token)
+        raise SystemExit
     if args.coding:
         if args.pause:
             parser.error("--coding cannot be paused")

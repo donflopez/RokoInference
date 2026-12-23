@@ -1,4 +1,9 @@
-use crate::{cache, config::Config, pool::Pool, vllm};
+use crate::{
+    cache,
+    config::Config,
+    pool::{Pool, WindowChoice},
+    vllm,
+};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
@@ -18,7 +23,7 @@ pub enum Admin {
 }
 struct Job {
     name: String,
-    full: bool,
+    choice: WindowChoice,
     tx: oneshot::Sender<Answer<Lease>>,
 }
 
@@ -106,7 +111,7 @@ impl State {
             if let Some(i) = self
                 .queue
                 .iter()
-                .position(|j| &j.name == current && (full || !j.full))
+                .position(|j| &j.name == current && j.choice.accepts(full))
             {
                 self.overtakes += 1;
                 return Ok(i);
@@ -127,7 +132,7 @@ pub struct Scheduler {
 enum Step {
     Wait(Duration),
     Dispatch(Job),
-    Switch(String, bool),
+    Switch(String, WindowChoice),
     Warm(String),
     Manual(Admin, oneshot::Sender<Answer<Value>>),
     Idle,
@@ -173,7 +178,7 @@ impl Scheduler {
              "idleSeconds": self.config.idle.as_secs(), "profiles": self.profiles
         })
     }
-    pub async fn acquire(&self, name: &str, full: bool, priority: bool) -> Answer<Lease> {
+    pub async fn acquire(&self, name: &str, choice: WindowChoice, priority: bool) -> Answer<Lease> {
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap();
@@ -183,7 +188,7 @@ impl Scheduler {
             }
             let job = Job {
                 name: name.into(),
-                full,
+                choice,
                 tx,
             };
             if priority {
@@ -273,7 +278,9 @@ impl Scheduler {
         if s.busy == 0
             && pool.parked.as_ref().is_some_and(|p| {
                 p.name == s.queue[0].name
-                    && (!s.queue[0].full || p.context >= self.config.profiles[&p.name].full.context)
+                    && s.queue[0]
+                        .choice
+                        .accepts(p.context >= self.config.profiles[&p.name].full.context)
             })
         {
             s.grace = false;
@@ -283,11 +290,11 @@ impl Scheduler {
             Err(d) => return Step::Wait(wait.min(d)),
         };
         let j = &s.queue[i];
-        if !pool.matches(&self.config, &j.name, j.full) {
+        if !pool.matches(&self.config, &j.name, j.choice) {
             if s.busy > 0 {
                 return Step::Wait(wait);
             }
-            let target = Step::Switch(j.name.clone(), j.full);
+            let target = Step::Switch(j.name.clone(), j.choice);
             s.clear_wait();
             s.switching = true;
             s.grace = false;
@@ -342,8 +349,8 @@ impl Scheduler {
                         scheduler: self.clone(),
                     }));
                 }
-                Step::Switch(name, full) => {
-                    let failed = pool.ensure(&self.config, &name, full).await.is_err();
+                Step::Switch(name, choice) => {
+                    let failed = pool.ensure(&self.config, &name, choice).await.is_err();
                     self.complete(&pool, failed.then_some(name.as_str()));
                 }
                 Step::Warm(name) => {
@@ -359,9 +366,10 @@ impl Scheduler {
                     let unload = matches!(action, Admin::Unload);
                     let load = matches!(action, Admin::Load(..));
                     let result = match action {
-                        Admin::Load(name, full) => {
-                            pool.ensure(&self.config, &name, full).await.map(|_| None)
-                        }
+                        Admin::Load(name, full) => pool
+                            .ensure(&self.config, &name, WindowChoice::minimum(full))
+                            .await
+                            .map(|_| None),
                         Admin::Unload => {
                             pool.unload().await.map(|_| Some(json!({"released":true})))
                         }
@@ -402,7 +410,7 @@ mod tests {
         for name in ["main", "muse"] {
             s.queue.push_back(Job {
                 name: name.into(),
-                full: true,
+                choice: WindowChoice::Full,
                 tx: oneshot::channel().0,
             });
         }

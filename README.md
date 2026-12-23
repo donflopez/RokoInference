@@ -46,7 +46,7 @@ The previous Node service uses the same port, key, control socket, model paths a
 | --- | --- | ---: | ---: | ---: | ---: |
 | `muse` | `muse` | 131,072 | 1,048,576 | 2 / 8 GiB | 8 / 16 GiB |
 | `nemotron` | `nemotron` | 1,048,576 | 1,048,576 | 2 GiB | 12 GiB |
-| `main` | `qwen` | 65,536 | 262,144 | 2 / 6 GiB | 4 / 8 GiB |
+| `main` | `qwen` | 131,072 | 262,144 | 2 / 6 GiB | 4 / 8 GiB |
 
 The budgets separated by a slash apply to ordinary and full windows in that order. These are the on-demand budgets. In a warm pair, each model caps its host KV allocation at the ordinary amount to reserve RAM for both sets of weights. Input, tools, images and generated tokens share the context. RokoBot keeps its existing `/model` aliases. Clients choose the model in each request.
 
@@ -78,7 +78,15 @@ To test persistent reuse, add `--pause`. Once paused, run `roko-llm unload` in a
 
 One model runs on the GPU. A second can remain parked in host RAM. The scheduler permits two simultaneous streams and 32 waiting jobs. A stream holds its slot until completion or cancellation. Up to six same-model follow-ups can pass a waiting switch within 12 seconds. The 650 ms grace period after a response is skipped when the requested engine is already parked with a large enough window. A single body is limited to 64 MiB with a shared 256 MiB admission budget.
 
-Large prompts can trigger token counting and one retry with the full profile. The larger Muse and Qwen profiles move some weights through RAM and can decode more slowly. On GPU allocation failure the service can retry once before using a GPU-only fallback without the extra cache tiers. Low memory may evict a parked model. Idle parking defaults to 900 seconds. The disk cache has no time-based expiry.
+The router asks the active vLLM tokenizer to count large requests and image inputs, including the chat template and tool definitions. It allows for the requested reply plus 4,096 tokens of headroom. A large image payload can fit in a small context. If counting is unavailable, the engine validates the prompt. A context error can trigger one retry with the full profile. The larger Muse and Qwen profiles move some weights through RAM and can decode more slowly. On GPU allocation failure the service can retry once before using a GPU-only fallback without the extra cache tiers. Low memory may evict a parked model. Idle parking defaults to 900 seconds. The disk cache has no time-based expiry.
+
+### Qwen on a 24 GiB GPU
+
+The ordinary Qwen profile keeps the weights in VRAM and allows CUDA graphs. Its GPU KV budget is 2,688 MiB. The 262,144-token profile keeps 5 GiB of GPU KV and streams some weights over PCIe. The 65,536-token fallback runs with a smaller GPU KV budget and no external cache connector.
+
+Set `max_output_tokens = 16384` on the Qwen entry in the RokoBot server configuration. Keep `context_limit = 262144`. The reply limit covers one generation, including reasoning. Other clients may request a larger reply explicitly. At 16,384 reply tokens, up to 110,592 prompt tokens fit in the ordinary profile with the router's headroom. A longer prompt promotes Qwen automatically. The next request that fits switches back, which can take a cold load. Windows have distinct disk caches.
+
+On an idle service run `python3 -I tests/live.py --qwen-speed` for a short prompt, a roughly 41K-token prompt and a repeated prefix. It reports the loaded context, cached input tokens, time to first text including any model switch, total elapsed seconds and decode tokens per second. Each sample requests 128 tokens at temperature zero with thinking disabled. The test uses the local GPU and sends no conversation content.
 
 ### Keeping two engines warm
 
@@ -142,6 +150,18 @@ On the development PC, the median of three runs gave the following p50 latencies
 | 1 KiB | 0.657 ms | 0.083 ms |
 | 64 KiB | 0.762 ms | 0.142 ms |
 | 512 KiB | 2.496 ms | 0.999 ms |
+
+### Qwen decoding on the RTX 4090
+
+The table compares the same Qwen3.8-27B-INT4 checkpoint under two loaded profiles. Each row is a single 128-token synthetic stream per profile, measured at the engine socket with no other requests running. Total time includes prefill and generation. The 131,072-token engine took 28.11 seconds to load before these samples.
+
+| Prompt | 262,144 with CPU offload | 131,072 on GPU | Total time before → after |
+| --- | ---: | ---: | ---: |
+| 135 tokens | 7.78 tokens/s | 53.63 tokens/s | 16.51 → 2.45 s |
+| 41,285 tokens, fresh | 7.58 tokens/s | 45.71 tokens/s | 36.96 → 22.91 s |
+| 41,285 tokens, 39,936 cached | 7.58 tokens/s | 45.67 tokens/s | 17.77 → 3.74 s |
+
+A second run through the authenticated router measured 53.60, 45.66 and 45.65 tokens/s at 131,072. The fresh 41K prompt needed about 20 seconds of prefill on both profiles. Long requests that need the 262,144-token profile still incur weight transfers during decoding.
 
 ### Live switching on the RTX 4090
 
