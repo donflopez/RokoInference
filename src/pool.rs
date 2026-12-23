@@ -61,7 +61,7 @@ impl Pool {
         let profile = &c.profiles[&old.name];
         let measure_steady_use = old.need == 0
             && c.preferred(&old.name)
-            && profile.fast.is_some()
+            && (profile.fast.is_some() || profile.map_qwen4_embeddings)
             && old.context >= profile.full.context;
         if can_park(&old)
             && old.park().await.is_ok()
@@ -123,14 +123,18 @@ impl Pool {
             eprintln!("Returning idle {name} to its ordinary window for the warm pair");
             release(&mut self.engine).await?;
         }
-        if !self.engine.as_ref().is_some_and(|e| c.preferred(&e.name))
-            || self.parked.as_ref().is_some_and(|e| e.name == name)
-        {
-            let full = c.warm_full
-                && !ordinary
-                && self.parked.is_none()
-                && available() >= c.profiles[name].full.floor_gib;
-            return self.ensure(c, name, WindowChoice::minimum(full)).await;
+        let keep_partner = self.engine.as_ref().is_some_and(|e| c.preferred(&e.name));
+        if !keep_partner || self.parked.as_ref().is_some_and(|e| e.name == name) {
+            let choice = if ordinary {
+                WindowChoice::Fast
+            } else {
+                WindowChoice::Any
+            };
+            self.ensure(c, name, choice).await?;
+            if keep_partner && self.parked.is_none() {
+                return Err("resuming the primary evicted its partner".into());
+            }
+            return Ok(());
         }
         self.prune();
         if !self.engine.as_ref().is_some_and(can_park) {
@@ -189,7 +193,6 @@ impl Pool {
         }) {
             self.trim().await?;
         }
-        let full = choice == WindowChoice::Full;
         let m = &c.profiles[name];
         let target = if self.parked.as_ref().is_some_and(|e| e.name == name) {
             self.parked.take()
@@ -216,6 +219,12 @@ impl Pool {
         if self.parked.is_some() && free_gpu().await? < m.gpu_min_mib {
             self.trim().await?
         }
+        let full = choice == WindowChoice::Full
+            || (choice == WindowChoice::Any
+                && c.warm_full
+                && c.preferred(name)
+                && !m.prefer_fast
+                && available() >= m.full.floor_gib);
         for _ in 0..2 {
             let sharing = self.parked.is_some();
             let oom = AtomicBool::new(false);

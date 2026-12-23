@@ -93,9 +93,9 @@ On an idle service run `python3 -I tests/live.py --qwen-speed` for a short promp
 
 ### Qwen4 on a 24 GiB GPU
 
-The `qwen4` profile serves the [W4A16 AutoRound checkpoint](https://huggingface.co/ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound) on demand. The download is about 42.3 GB. The FP8 n-gram table occupies about 19.1 GiB of RAM. Mapped input embeddings and vision weights free another 1.78 GiB of VRAM. The active experts, three-token MTP drafting and a 2,224 MiB NVFP4 KV cache run on the GPU. Text, images, tools, thinking and the answer share a single 262,144-token window.
+The `qwen4` profile serves the [W4A16 AutoRound checkpoint](https://huggingface.co/ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound) on demand. The download is about 42.3 GB. When Qwen4 runs on demand, its FP8 n-gram table occupies about 19.1 GiB of RAM. The warm profile reads those rows from the checkpoint and lets Linux cache them in available RAM. Mapped input embeddings and vision weights free another 1.78 GiB of VRAM. The active experts, three-token MTP drafting and a 2,224 MiB NVFP4 KV cache run on the GPU. Text, images, tools, thinking and the answer share a single 262,144-token window.
 
-The model needs almost the entire GPU. The scheduler may release both sleeping engines before starting Qwen4. It restores the preferred pair after the quiet interval. Allow at least 34 GiB of available host RAM before launch. If the ordinary engine cannot start, the fallback uses a disk-backed n-gram table, omits drafting and the external prompt cache, and keeps the 262,144-token window. It reads rows from the checkpoint files and may benefit from the OS page cache. Prompt cache storage is independent.
+The model needs almost the entire GPU. When configured on demand, Qwen4 may release both preferred engines and needs at least 34 GiB of available host RAM at startup. The scheduler restores the preferred pair after the quiet interval. If the ordinary engine cannot start, the fallback uses a disk-backed n-gram table, omits drafting and the external prompt cache, and keeps the 262,144-token window. It reads rows from the checkpoint files and may benefit from the OS page cache. Prompt cache storage is independent.
 
 Use the RokoInference connection for discovery. For a short RokoBot selector with thinking controls, give the local model entry the name and ID `qwen4`, a context limit of 262144, a reply limit of 16384 and a maximum of two images. Set `chat_template_kwargs.enable_thinking` to false for off, or set `chat_template_kwargs.reasoning_effort` to `low`, `high` or `xhigh`. Keep the original `main` entry with ID `qwen` for Qwen 3.8.
 
@@ -103,24 +103,25 @@ On an idle service, run `roko-llm load qwen4`, then `python3 -I tests/live.py --
 
 ### Keeping two engines warm
 
-For a dedicated GPU, add the following lines to `~/.config/roko-inference/environment` and restart the idle user service.
+For Qwen4 and Muse, configure the user service in `~/.config/roko-inference/environment` and restart it when the queue is idle.
 
 ```ini
-ROKO_WARM_MODELS=muse,nemotron
+ROKO_WARM_MODELS=qwen4,muse
 ROKO_WARM_FULL=1
+ROKO_WARM_KV_GIB=1
 ```
 
-The names are profile keys. On startup the service loads Muse, parks its weights in RAM, starts Nemotron and switches back to Muse if resources permit. Incoming chats take priority between loads. Cold starts already in progress run to completion.
+The first profile loads first and has priority for remaining in RAM during other work. Qwen4 needs the most free VRAM at startup. The service targets 262,144 tokens for Qwen4 and 1,048,576 for Muse. One engine runs on the GPU while the other sleeps in host RAM. The pair uses Qwen4’s disk-backed n-gram table with three-token MTP drafting and the external prompt cache. The cold fallback also uses a disk-backed table but omits drafting and the external cache.
 
-The normal idle timer leaves this pair resident. Both Qwen models start on request. When both engines are resident, the service preferentially retains the first profile in RAM, since Muse needs more free VRAM at startup. After 60 quiet seconds (or the configured positive idle timeout if shorter), the service restores the pair. `roko-llm unload` suspends this policy until the next load, chat or service restart. Use it to free VRAM for another application.
+Nemotron and Qwen 3.8 start on request. A request for a third model can evict one or both engines. The scheduler attempts to restore the preferred pair after 60 quiet seconds or the configured positive idle timeout if shorter. A request for Muse before that interval can start its full window when memory is available. Chats take priority between loads. Cold starts already in progress run to completion.
 
-With `ROKO_WARM_FULL=1`, the pair targets 1,048,576 tokens for each engine. The first park of an expanded profile includes an extra wake and park to measure how much VRAM it needs after the one-time startup allocations disappear. For faster short-prompt decoding, omit the second setting to start Muse with 131,072 tokens.
+To keep Muse and Nemotron warm instead, use `ROKO_WARM_MODELS=muse,nemotron`. Both target 1,048,576 tokens with `ROKO_WARM_FULL=1`. Both Qwen models then start on demand. Without `ROKO_WARM_FULL`, Muse starts with 131,072 tokens for faster short requests. `roko-llm unload` suspends automatic warmup until the next load, chat or service restart.
 
 The bundled warm profiles reserve 2 GiB of RAM each for prompt caching by default. On a 64 GiB host, set `ROKO_WARM_KV_GIB=1` to free another 2 GiB for the weight backups and other applications. This caps only the two warm engines' host buffers. GPU cache sizes, disk budgets and context limits stay unchanged. Long repeated prefixes may need more disk reads or prefill.
 
-Long requests can still promote Muse to 1,048,576 and Qwen to 262,144. A larger window may require a cold reload or eviction. If the expanded profile prevents the pair from fitting, an idle engine can return to its ordinary window. No request is shortened to keep another engine warm. The service checks available RAM before parking, releases the parked engine below 6 GiB available and backs off after a failed background start.
+Long requests can still promote Muse to 1,048,576 and Qwen to 262,144. A larger window may require a cold reload or eviction. If the expanded profile prevents the pair from fitting, an idle engine can return to its ordinary window. No request is shortened to keep another engine warm. Before parking, the service estimates the host memory required for weights and runtime state, excluding the GPU KV allocation vLLM discards. It releases the parked engine below 6 GiB available. If a background start fails or resuming the primary evicts its partner, it defers further warmup for five minutes. Requests can still trigger a load.
 
-Run `roko-llm status` to see both loaded windows. Once both are idle, `python3 -I tests/live.py --switches 3` times three round trips using the control socket, then three more using short synthetic chat requests with fresh salts. It checks the answer and reports median and range in each direction. First-token measurements include switching, prompt processing and any reasoning tokens that arrive first. The test stops if a competing request or eviction changes the expected pair.
+Confirm both windows with `roko-llm status` before timing switches. The configured pair alone does not confirm that both engines fit. Once both are idle, `python3 -I tests/live.py --switches 3` times three round trips using the control socket, then three more using short synthetic chat requests with fresh salts. It checks the answer and reports median and range in each direction. First-token measurements include switching, prompt processing and any reasoning tokens that arrive first. The test stops if a competing request or eviction changes the expected pair.
 
 ### Configuration
 

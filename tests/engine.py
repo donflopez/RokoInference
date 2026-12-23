@@ -25,7 +25,14 @@ if tool == "hf":
         print(name, sha, file=log)
     sys.exit()
 if tool == "nvidia-smi":
-    print(1300 if list(root.glob("awake-*")) else 24000)
+    available = 24000
+    if (root / "sleeping-qwen4").exists():
+        available = 21938
+    if list(root.glob("awake-*")):
+        available = 1300
+    if (root / "crowded").exists() and len(list(root.glob("sleeping-*"))) == 2:
+        available = 20000
+    print(available)
     sys.exit()
 if tool == "findmnt":
     print("/dev/mock")
@@ -44,6 +51,7 @@ assert "--no-enable-log-requests" in args
 if "--offload-group-size" in args:
     assert any("pinned_max_round_threshold_mb:1" in arg for arg in args)
 model = args[args.index("--served-model-name") + 1]
+warm = os.getenv("ROKO_WARM_MODELS", "").split(",")
 if model == "muse":
     assert args[args.index("--tool-call-parser") + 1] == "roko_muse"
     assert args[args.index("--reasoning-parser") + 1] == "muse"
@@ -60,7 +68,9 @@ if model == "qwen4":
     assert "/qwen4-start.py" in args and "/draft-start.py" not in args
     assert "embed_tokens" in args and "visual" in args
     if "--enable-sleep-mode" in args:
-        assert "--speculative-config" in args and "--engram-config.disk_offload" not in args
+        assert "--speculative-config" in args
+        assert ("--engram-config.disk_offload" in args) == (model in warm)
+        assert ("--engram-config.cpu_offload" in args) == (model not in warm)
         if (root / "low_ram").exists():
             sys.exit("fixture memory pressure")
     else:
@@ -77,7 +87,7 @@ if "--enable-sleep-mode" in args:
     else:
         opts = json.loads(args[args.index("--kv-transfer-config") + 1])
         assert opts["kv_connector_extra_config"]["secondary_tiers"][0]["type"] == "PrivateNVMe"
-        cap = 1 if "ROKO_WARM_KV_GIB" in os.environ and model in ("muse", "nemotron") else 2
+        cap = 1 if "ROKO_WARM_KV_GIB" in os.environ and model in warm else 2
         assert opts["kv_connector_extra_config"]["cpu_bytes_to_use"] == cap << 30
 with (root / "starts").open("a") as log:
     print(model, limit, "--enable-sleep-mode" in args, file=log)
@@ -87,7 +97,16 @@ if (root / "oom").exists():
 if model == "nemotron" and (root / "fail_warmup").exists():
     sys.exit("fixture startup failure")
 running.touch()
-signal.signal(signal.SIGTERM, lambda *_: (running.unlink(missing_ok=True), sys.exit(0)))
+sleeping = root / ("sleeping-" + model)
+
+
+def stop(*_):
+    running.unlink(missing_ok=True)
+    sleeping.unlink(missing_ok=True)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, stop)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -115,8 +134,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/sleep?"):
             assert "reset_connector=false" in self.path
             running.unlink()
+            sleeping.touch()
             return self.reply({"status": "sleeping"})
         if self.path == "/wake_up":
+            sleeping.unlink()
             running.touch()
             return self.reply({"status": "awake"})
         if self.path == "/tokenize":

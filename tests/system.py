@@ -58,7 +58,7 @@ class Fixture:
         models = json.loads((repo / "vllm/profiles.json").read_text())
         for model in models.values():
             model["gpu_min_mib"] = 1024
-            for kind in ("fast", "full"):
+            for kind in ("fast", "full", "paired_full"):
                 if kind in model:
                     model[kind].update(ram_gib=2, floor_gib=2)
         Path(self.env["ROKO_PROFILES"]).write_text(json.dumps(models))
@@ -296,6 +296,51 @@ def warm_test(f):
     print("PASS automatic warm pair, no idle eviction, hot swaps, context expansion, Qwen on demand and manual unload")
 
 
+def warm_qwen4(f):
+    def ready():
+        s = f.ctl()
+        return s["ready"] and s["model"] == "qwen4" and s["parked"] == "muse"
+
+    def starts():
+        return [row.split()[0] for row in (f.root / "starts").read_text().splitlines()]
+
+    def windows():
+        s = f.ctl()
+        assert s["warmingEnabled"] and s["warmFull"] and s["canSleep"]
+        assert {s["model"]: s["context"], s["parked"]: s["parkedContext"]} == {"qwen4": 262144, "muse": 1048576}
+
+    eventually(ready)
+    windows()
+    for model in ("muse", "qwen4", "muse"):
+        f.send(body("switch", model))
+        assert f.ctl()["model"] == model
+        windows()
+    assert starts() == ["qwen4", "muse"]
+    for profile, model, ctx in (("nemotron", "nemotron", 1048576), ("main", "qwen", 131072)):
+        before = starts()
+        f.send(body("on demand", model))
+        state = f.ctl()
+        assert state["model"] == profile and state["context"] == ctx
+        assert state["parked"] == "qwen4" and state["parkedContext"] == 262144
+        eventually(ready)
+        windows()
+        assert starts() == before + [model, "muse"]
+    f.send(body("temporary", "qwen"))
+    f.send(body("before the idle timer", "muse"))
+    windows()
+    print("PASS Qwen4 and Muse keep full contexts and recover after Nemotron and Qwen 3.8")
+    f.ctl("unload")
+    (f.root / "crowded").touch()
+    before = starts()
+    f.ctl("load/qwen4")
+    eventually(lambda: len(starts()) >= len(before) + 2)
+    eventually(lambda: f.ctl()["ready"] and f.ctl()["model"] == "qwen4" and not f.ctl()["parked"])
+    time.sleep(1.3)
+    assert starts() == before + ["qwen4", "muse"]
+    f.send(body("still available", "qwen4"))
+    print("PASS warmup backs off when resuming the primary would evict its partner")
+
+
 def bench(f):
     client = http.client.HTTPConnection("127.0.0.1", f.port, timeout=12)
     for size in (1024, 65536, 524288):
@@ -349,5 +394,14 @@ if __name__ == "__main__":
                 assert [s.split()[0] for s in (fixture.root / "starts").read_text().splitlines()] == ["muse","nemotron","qwen","nemotron"]
                 print("PASS preserve primary on Qwen entry from the secondary")
                 print("PASS full-context startup and two-way resume without relaunch")
+            finally:
+                fixture.stop()
+
+        with tempfile.TemporaryDirectory() as d:
+            fixture = Fixture(Path(d))
+            fixture.env.update(ROKO_WARM_MODELS="qwen4,muse", ROKO_WARM_FULL="1", ROKO_WARM_KV_GIB="1")
+            try:
+                fixture.start()
+                warm_qwen4(fixture)
             finally:
                 fixture.stop()

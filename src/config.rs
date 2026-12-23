@@ -35,6 +35,7 @@ pub struct Model {
     pub checkpoint: Option<u64>,
     pub fast: Option<Window>,
     pub full: Window,
+    pub paired_full: Option<Window>,
     pub fallback: Option<Window>,
     pub args: Vec<String>,
 }
@@ -49,6 +50,22 @@ pub struct Window {
     #[serde(default)]
     pub floor_gib: u64,
     pub args: Vec<String>,
+}
+impl Window {
+    pub fn first_sleep_gib(&self, gpu_mib: u64) -> u64 {
+        let kv_gib = self
+            .args
+            .windows(2)
+            .find(|args| args[0] == "--kv-cache-memory-bytes")
+            .and_then(|args| args[1].parse::<u64>().ok())
+            .unwrap_or(0)
+            >> 30;
+        gpu_mib
+            .div_ceil(1024)
+            .saturating_add(1)
+            .saturating_sub(kv_gib)
+            .max(6)
+    }
 }
 impl Model {
     pub fn windows(&self) -> impl Iterator<Item = (&'static str, &Window)> {
@@ -135,6 +152,9 @@ fn reserve_pair_memory(profiles: &mut Profiles, pair: &[String; 2], limit: u64) 
     }
     for name in pair {
         let model = profiles.get_mut(name).unwrap();
+        if let Some(paired) = model.paired_full.take() {
+            model.full = paired;
+        }
         let cap = model.fast.as_ref().map_or(limit, |w| w.ram_gib.min(limit));
         for window in model.fast.iter_mut().chain([&mut model.full]) {
             let saved = window.ram_gib.saturating_sub(cap);
@@ -157,7 +177,10 @@ fn validate(profiles: &Profiles) -> Result<()> {
             || (m.prefer_fast && m.fast.as_ref().is_none_or(|w| w.context >= m.full.context))
             || m.args.iter().filter(|s| s.as_str() == "@window").count() != 1
             || m.args.iter().filter(|s| s.as_str() == "@id").count() != 1
-            || m.windows().any(|(_, w)| {
+            || m.paired_full
+                .as_ref()
+                .is_some_and(|w| w.context != m.full.context)
+            || m.windows().map(|(_, w)| w).chain(&m.paired_full).any(|w| {
                 w.context == 0
                     || w.context > m.full.context
                     || w.ram_gib == 0
@@ -409,6 +432,47 @@ mod tests {
         }
         assert_eq!(profiles["muse"].fast.as_ref().unwrap().ram_gib, 1);
         assert_eq!(profiles["main"].full.ram_gib, 6);
+    }
+    #[test]
+    fn paired_window_keeps_qwen4_context_drafting_and_cache_budget() {
+        let mut profiles: Profiles =
+            serde_json::from_str(include_str!("../vllm/profiles.json")).unwrap();
+        let has = |w: &Window, flag: &str| w.args.iter().any(|s| s == flag);
+        assert!(has(&profiles["qwen4"].full, "--engram-config.cpu_offload"));
+        let pair = warm_pair("qwen4,muse", &profiles).unwrap().unwrap();
+        reserve_pair_memory(&mut profiles, &pair, 1).unwrap();
+        validate(&profiles).unwrap();
+        let qwen4 = &profiles["qwen4"];
+        let window = qwen4.window(false, true).1;
+        assert_eq!(
+            (window.context, window.ram_gib, window.disk_gib),
+            (262144, 1, 8)
+        );
+        assert!(has(window, "--engram-config.disk_offload"));
+        assert!(!has(window, "--engram-config.cpu_offload"));
+        assert!(has(window, "--speculative-config"));
+        let muse = &profiles["muse"];
+        assert!(muse.gpu_min_mib <= 21938);
+        assert_eq!(muse.full.first_sleep_gib(muse.gpu_min_mib), 16);
+        assert_eq!(muse.full.first_sleep_gib(1024), 6);
+        assert_eq!(profiles["muse"].full.context, 1048576);
+        assert_eq!(profiles["nemotron"].full.ram_gib, 2);
+        assert_eq!(profiles["main"].full.ram_gib, 6);
+    }
+    #[test]
+    fn paired_window_cannot_shrink_context_or_underflow_the_memory_reserve() {
+        let mut profiles: Profiles =
+            serde_json::from_str(include_str!("../vllm/profiles.json")).unwrap();
+        let paired = |models: &mut Profiles, context, floor| {
+            let m = models.get_mut("qwen4").unwrap();
+            let w = m.paired_full.as_mut().unwrap();
+            w.context = context;
+            w.floor_gib = floor;
+        };
+        paired(&mut profiles, 131072, 15);
+        assert!(validate(&profiles).is_err());
+        paired(&mut profiles, 262144, 0);
+        assert!(validate(&profiles).is_err());
     }
     #[test]
     fn bad_paths_and_unsafe_modes_fail() {

@@ -399,7 +399,7 @@ impl Engine {
             client,
             context: 0,
             can_sleep: park,
-            first_sleep_gib: m.gpu_min_mib.div_ceil(1024).saturating_add(1).max(6),
+            first_sleep_gib: m.window(full, park).1.first_sleep_gib(m.gpu_min_mib),
             need: 0,
             child,
         };
