@@ -6,7 +6,7 @@ The Python adapters run inside the pinned container. The Rust build embeds them 
 
 ## Components
 
-- [roko_kv.py](roko_kv.py) extends vLLM's [filesystem secondary tier](https://docs.vllm.ai/en/stable/api/vllm/v1/kv_offload/tiering/fs/manager/). It uses the [tiering connector](https://docs.vllm.ai/en/latest/api/vllm/v1/kv_offload/tiering/spec/) to pass blocks through RAM and keeps a bounded disk cache per profile. The largest full-window RAM budget is 8 GiB. The five disk budgets total 48 GiB of block payload plus metadata. New writes stop when they would drop available filesystem space below 64 GiB.
+- [roko_kv.py](roko_kv.py) extends vLLM's [filesystem secondary tier](https://docs.vllm.ai/en/stable/api/vllm/v1/kv_offload/tiering/fs/manager/). It uses the [tiering connector](https://docs.vllm.ai/en/latest/api/vllm/v1/kv_offload/tiering/spec/) to pass blocks through RAM and keeps a bounded disk cache per profile. The largest full-window RAM budget is 8 GiB. The six disk budgets total 56 GiB of block payload plus metadata. New writes stop when they would drop available filesystem space below 64 GiB.
 - [draft-start.py](draft-start.py) validates the pinned source files and applies memory and DFlash changes inside each disposable container. The Muse assistant shares vocabulary weights with the target. Its external store retains the complete sliding window needed by the loader. The Marlin change avoids a large temporary allocation when loading quantized weights. The adapter does not modify the base image or model files.
 - The switcher uses [level-one sleep](https://docs.vllm.ai/en/latest/features/sleep_mode/) and keeps the offload connector alive. A later engine process can recover matching blocks from its profile's disk directory. Linux can satisfy filesystem reads from RAM.
 
@@ -23,6 +23,12 @@ For automatic tool choice with an object-valued `call_tool.input`, the constrain
 At startup the Muse container checks the shipped template digest and builds a private copy using the pinned tokenizer's control tokens. Literal source text such as `<|`, `<image>` and `<video>` survives the round trip. Real image parts still produce the model's patch token. No downloaded files are overwritten. Recheck the tokenizer and the template when changing model revisions.
 
 Run `scripts/test-vllm --muse` with the pinned Muse tokenizer present for the offline parser, prompt and grammar regression tests.
+
+## Qwen4 memory and tool support
+
+The pinned model uses Qwen’s tokenizer and processor code from the read-only checkpoint. The container cannot fetch code at runtime. Run `scripts/test-vllm --qwen4` after fetching the weights to verify the source hashes, reasoning controls, literal text in tool output, both parsers and the model adapter.
+
+With `map_qwen4_embeddings`, [qwen4-start.py](qwen4-start.py) verifies the exact vLLM implementation before registering its input embedding with the built-in CPU offloader inside the disposable container. The `visual` and `embed_tokens` parameter filters keep vision and input lookup tables in host RAM. Leave the output projection and routed experts on the GPU. The sparse indexer uses a 64 MiB prefill workspace. Changing the pinned image requires reviewing the module digest and rechecking the full context on the intended GPU.
 
 ## Profiles
 

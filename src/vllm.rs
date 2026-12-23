@@ -176,6 +176,9 @@ async fn launch_command(
         cmd.args(["-e", var]);
     }
     let mut flags = m.flags(w);
+    if m.map_qwen4_embeddings {
+        cmd.args(["-e", "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64"]);
+    }
     if flags.iter().any(|arg| arg == "/roko_muse.py") {
         mount(
             &mut cmd,
@@ -235,13 +238,21 @@ async fn launch_command(
         }
     }
     cmd.arg(format!("--shm-size={shm}g"));
-    if m.patch && (sleepable || m.draft.is_some()) {
-        mount(
-            &mut cmd,
-            &c.runtime.join("draft-start.py"),
-            "/draft-start.py:ro",
-        )?;
-        cmd.args(["--entrypoint", "python3", &c.image.image, "/draft-start.py"]);
+    let adapter = if m.map_qwen4_embeddings {
+        Some("qwen4-start.py")
+    } else if m.patch && (sleepable || m.draft.is_some()) {
+        Some("draft-start.py")
+    } else {
+        None
+    };
+    if let Some(script) = adapter {
+        mount(&mut cmd, &c.runtime.join(script), &format!("/{script}:ro"))?;
+        cmd.args([
+            "--entrypoint",
+            "python3",
+            &c.image.image,
+            &format!("/{script}"),
+        ]);
     } else {
         cmd.args(["--entrypoint", "vllm", &c.image.image]);
     }

@@ -84,7 +84,7 @@ def control(target=None, allow_active=False):
         client.close()
 
 
-def qwen_speed(token):
+def qwen_speed(token, model):
     salt = secrets.token_hex(32)
     for padding in (100, 41250, 41250):
         before = control(allow_active=True)
@@ -93,7 +93,7 @@ def qwen_speed(token):
         text = "The following is padding." + " blue" * padding
         text += "\nWrite a long Python implementation of a CSV parser with tests. Start your code now."
         request = {
-            "model": "qwen", "stream": True, "stream_options": {"include_usage": True},
+            "model": model, "stream": True, "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": False}, "cache_salt": salt,
             "temperature": 0, "max_tokens": 128, "min_tokens": 128, "ignore_eos": True,
             "messages": [{"role": "user", "content": text}],
@@ -106,16 +106,45 @@ def qwen_speed(token):
                 if any(choice["delta"].get(k) for k in ("content", "reasoning", "reasoning_content")):
                     times.append(time.monotonic())
         after = control(allow_active=True)
-        if after["model"] != "main" or after["busy"] or after["queued"]:
+        if after["profiles"][after["model"]]["id"] != model or after["busy"] or after["queued"]:
             raise RuntimeError("Another request interrupted the benchmark")
         if len(times) < 2 or usage.get("completion_tokens") != 128:
             raise RuntimeError("Expected 128 generated tokens in a streaming response")
         print(json.dumps({
-            "context": after["context"], "prompt": usage["prompt_tokens"],
+            "model": model, "context": after["context"], "prompt": usage["prompt_tokens"],
             "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
             "first_s": round(times[0] - start, 3), "total_s": round(time.monotonic() - start, 3),
             "tokens": usage["completion_tokens"], "tps": round(127 / (times[-1] - times[0]), 2),
         }), flush=True)
+
+
+def qwen4_context(token):
+    before = control(allow_active=True)
+    if before["busy"] or before["queued"]:
+        raise RuntimeError("Wait for an idle engine")
+    code = str(100000 + secrets.randbelow(900000))
+    text = ("Remember the value in the document.\n" + " stone" * 123421
+            + f"\nThe recovery number for Sky Harbor is {code}.\n" + " water" * 137850
+            + "\nReturn just the six digits of the Sky Harbor recovery number.")
+    body = {
+        "model": "qwen4", "stream": True, "stream_options": {"include_usage": True},
+        "temperature": 0, "cache_salt": secrets.token_hex(32), "max_tokens": 64,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "messages": [{"role": "user", "content": text}],
+    }
+    start = time.monotonic()
+    answer, usage = "", {}
+    for event in stream(body, token):
+        usage = event.get("usage") or usage
+        for choice in event.get("choices", []):
+            answer += choice["delta"].get("content") or ""
+    after = control(allow_active=True)
+    correct = re.findall(r"\d{6}", answer) == [code]
+    prompt = usage.get("prompt_tokens", 0)
+    print(json.dumps(dict(model="qwen4", context=after["context"], prompt=prompt,
+                          correct=correct, seconds=round(time.monotonic() - start, 3))), flush=True)
+    if not correct or not 260000 < prompt < 262144 or after["context"] != 262144 or after["model"] != "qwen4":
+        raise RuntimeError("Qwen4 full-window retrieval failed")
 
 
 def switches(token, rounds):
@@ -148,8 +177,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("model", nargs="?", help="API model ID")
     mode.add_argument("--switches", type=int, metavar="ROUNDS", help="Benchmark both warm models in each direction")
-    mode.add_argument("--qwen-speed", action="store_true", help="Measure short, 41K and cached Qwen decoding")
-    mode.add_argument("--coding", action="store_true", help="Run the Muse coding fixtures through the local API")
+    mode.add_argument("--qwen-speed", nargs="?", const="qwen", choices=("qwen", "qwen4"), help="Measure short, 41K and cached decoding")
+    mode.add_argument("--qwen4-context", action="store_true", help="Retrieve a random number in a 261K Qwen4 prompt")
+    mode.add_argument("--coding", nargs="?", const="muse", metavar="MODEL", help="Run coding fixtures on a loaded model (default muse)")
     parser.add_argument("--pause", action="store_true", help="Wait for a manual engine reload after the first request")
     args = parser.parse_args()
     home = Path(os.getenv("ROKO_INFERENCE_HOME", Path.home() / ".local/share/roko-vllm"))
@@ -157,13 +187,18 @@ if __name__ == "__main__":
     if args.qwen_speed:
         if args.pause:
             parser.error("--qwen-speed cannot be paused")
-        qwen_speed(token)
+        qwen_speed(token, args.qwen_speed)
+        raise SystemExit
+    if args.qwen4_context:
+        if args.pause:
+            parser.error("--qwen4-context cannot be paused")
+        qwen4_context(token)
         raise SystemExit
     if args.coding:
         if args.pause:
             parser.error("--coding cannot be paused")
         suite = runpy.run_path(str(Path(__file__).with_name("coding.py")))
-        suite["benchmark"](lambda body: stream(body, token), lambda: control(allow_active=True))
+        suite["benchmark"](lambda body: stream(body, token), lambda: control(allow_active=True), args.coding)
         raise SystemExit
     if args.switches is not None:
         if args.pause or not 1 <= args.switches <= 50:

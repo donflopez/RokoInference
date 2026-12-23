@@ -52,6 +52,21 @@ if model == "muse":
     assert args[args.index("--chat-template") + 1] == "/tmp/roko_muse.jinja"
 else:
     assert "--tool-parser-plugin" not in args
+if model == "qwen4":
+    assert args[args.index("--tool-call-parser") + 1] == "qwen4"
+    assert args[args.index("--reasoning-parser") + 1] == "qwen4"
+    assert "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64" in args
+    assert "--trust-remote-code" in args
+    assert "/qwen4-start.py" in args and "/draft-start.py" not in args
+    assert "embed_tokens" in args and "visual" in args
+    if "--enable-sleep-mode" in args:
+        assert "--speculative-config" in args and "--engram-config.disk_offload" not in args
+        if (root / "low_ram").exists():
+            sys.exit("fixture memory pressure")
+    else:
+        assert "--speculative-config" not in args and "--engram-config.disk_offload" in args
+else:
+    assert "--trust-remote-code" not in args
 limit = int(args[args.index("--max-model-len") + 1])
 sock_dir = next(a.split(":")[0] for a in args if a.endswith(":/sockets:rw"))
 running = root / ("awake-" + model)
@@ -108,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
             if b"image_url" in body:
                 assert b"data:image/png;base64," in body and json.loads(body)["tools"]
                 (root / "counted_image").touch()
-            return self.reply({"count": 170000 if b"promote" in body else 3000})
+            return self.reply({"count": 170000 if b"promote" in body else 261300 if b"Sky Harbor" in body else 3000})
         assert self.path == "/v1/chat/completions"
         assert running.exists()
         assert self.headers.get("Authorization") is None
@@ -120,9 +135,16 @@ class Handler(BaseHTTPRequestHandler):
             code = json.loads(body)["messages"][1]["content"].split("The code is ")[1][:6]
             event = {"choices": [{"delta": {"content": code}}], "usage": {"prompt_tokens": 500}}
             data = b"data: " + json.dumps(event).encode() + b"\n\n"
+        elif b"Sky Harbor" in body:
+            assert model == "qwen4" and limit == 262144
+            text = json.loads(body)["messages"][0]["content"]
+            code = text.split("Sky Harbor is ")[1][:6]
+            count = text.count(" stone") + text.count(" water")
+            event = {"choices": [{"delta": {"content": code}}], "usage": {"prompt_tokens": count}}
+            data = b"data: " + json.dumps(event).encode() + b"\n\n"
         elif b"The following is padding." in body:
             value = json.loads(body)
-            assert model == "qwen" and value["min_tokens"] == value["max_tokens"] == 128
+            assert model in ("qwen", "qwen4") and value["min_tokens"] == value["max_tokens"] == 128
             count = value["messages"][0]["content"].count(" blue")
             event = {"choices": [{"delta": {"content": "x"}}]}
             usage = {"usage": {"prompt_tokens": count, "completion_tokens": 128}}

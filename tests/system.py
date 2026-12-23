@@ -80,7 +80,7 @@ class Fixture:
             cli("fetch", name)
             cli("fetch", name)
         cli("check")
-        assert len((self.root / "fetched").read_text().splitlines()) == 4
+        assert len((self.root / "fetched").read_text().splitlines()) == 5
         print("PASS key preservation, pinned image and idempotent weight provisioning")
 
     def start(self):
@@ -169,7 +169,7 @@ def test(f):
     f.send(b'{"stream":false,"messages":[],"model":"muse"}', 400)
     f.send(body("x", "bad"), 400)
     catalog = json.loads(f.send(b"", route="/v1/models", method="GET"))
-    assert {m["id"] for m in catalog["data"]} == {"qwen", "nemotron", "muse"}
+    assert {m["id"] for m in catalog["data"]} == {"qwen", "nemotron", "muse", "qwen4"}
     assert not (f.root / "starts").exists()
     (f.root / "oom").touch()
     f.send(body("hello"))
@@ -230,6 +230,23 @@ def test(f):
     assert len((f.root / "starts").read_text().splitlines()) == 8 + (not warm) + (not idle_warm)
     print("PASS RAM-only storage fallback, purge scope and sleeping engine reuse")
     adaptive_qwen(f)
+    f.send(body("small", "qwen4"))
+    assert f.ctl()["model"] == "qwen4"
+    run = subprocess.run([sys.executable, "-I", str(repo / "tests/live.py"), "--qwen-speed", "qwen4"],
+                         env=f.env, check=True, capture_output=True, text=True, timeout=12)
+    assert [json.loads(line)["model"] for line in run.stdout.splitlines()] == ["qwen4"] * 3
+    run = subprocess.run([sys.executable, "-I", str(repo / "tests/live.py"), "--qwen4-context"],
+                         env=f.env, check=True, capture_output=True, text=True, timeout=12)
+    assert json.loads(run.stdout)["correct"]
+    assert f.ctl()["context"] == 262144
+    f.ctl("unload")
+    (f.root / "low_ram").touch()
+    f.send(body("limited memory", "qwen4"))
+    assert f.ctl()["context"] == 262144 and not f.ctl()["canSleep"]
+    f.send(body("original", "qwen"))
+    assert f.ctl()["model"] == "main"
+    f.ctl("unload")
+    print("PASS independent Qwen 3.8 and Qwen4 routing and full context")
 
 
 def warm_test(f):

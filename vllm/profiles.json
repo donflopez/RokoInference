@@ -149,5 +149,57 @@
       "--mm-processor-kwargs",
       "{\"size\":{\"longest_edge\":1048576,\"shortest_edge\":65536}}"
     ]
+  },
+  "qwen4": {
+    "id": "qwen4",
+    "weights": "ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound/4ffea364993cef666baef2e9255edf9dbc5bb695",
+    "gpu_min_mib": 23200,
+    "full": {
+      "context": 262144,
+      "ram_gib": 2,
+      "disk_gib": 8,
+      "floor_gib": 34,
+      "args": [
+        "--kv-cache-memory-bytes",
+        "2332033024",
+        "--engram-config.cpu_offload",
+        "true",
+        "--speculative-config",
+        "{\"method\":\"mtp\",\"num_speculative_tokens\":3,\"index_share_for_mtp_iteration\":true}"
+      ]
+    },
+    "args": [
+      "@window",
+      "--served-model-name",
+      "@id",
+      "--trust-remote-code",
+      "--kv-cache-dtype",
+      "nvfp4",
+      "--attention-config.indexer_kv_dtype",
+      "fp8",
+      "--tool-call-parser",
+      "qwen4",
+      "--reasoning-parser",
+      "qwen4",
+      "--limit-mm-per-prompt",
+      "{\"image\":2,\"video\":0}",
+      "--mm-processor-kwargs",
+      "{\"size\":{\"longest_edge\":1048576,\"shortest_edge\":65536}}",
+      "--cpu-offload-gb",
+      "2",
+      "--cpu-offload-params",
+      "embed_tokens",
+      "visual"
+    ],
+    "map_qwen4_embeddings": true,
+    "fallback": {
+      "context": 262144,
+      "args": [
+        "--kv-cache-memory-bytes",
+        "2147483648",
+        "--engram-config.disk_offload",
+        "true"
+      ]
+    }
   }
 }

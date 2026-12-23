@@ -3,13 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 image=$(python3 -c 'import json; print(json.load(open("vllm/engine.json"))["image"])')
 mounts=()
-if [[ ${1:-} == --muse ]]; then
-    revision=$(python3 -c 'import json; print(json.load(open("vllm/profiles.json"))["muse"]["weights"])')
+if [[ ${1:-} == --muse || ${1:-} == --qwen4 ]]; then
+    revision=$(python3 -c 'import json, sys; print(json.load(open("vllm/profiles.json"))[sys.argv[1]]["weights"])' "${1#--}")
     model="${ROKO_MODEL_ROOT:-$HOME/models/vllm}/$revision"
-    test -r "$model/tokenizer.json"
+    test -r "$model/tokenizer_config.json"
     mounts=(-v "$model:/model:ro")
 fi
 podman run --rm --pull=never --network none --tmpfs /draft:rw,mode=0700,size=64k --user 0:0 --umask=0077 --cap-drop all --security-opt=no-new-privileges \
     -e VLLM_NO_USAGE_STATS=1 -e HF_HUB_OFFLINE=1 -e DO_NOT_TRACK=1 -e PYTHONDONTWRITEBYTECODE=1 \
     -v "$PWD/vllm:/extensions:ro" "${mounts[@]}" --entrypoint /bin/bash "$image" \
-    -ec 'python3 /extensions/test_tier.py; python3 /extensions/test_adapter.py; if [[ -f /model/tokenizer.json ]]; then python3 /extensions/test_muse.py; fi'
+    -ec 'python3 /extensions/test_tier.py; python3 /extensions/test_adapter.py; if [[ -f /model/tokenizer.json ]]; then python3 /extensions/test_muse.py; elif [[ -f /model/tiktoken.model ]]; then python3 /extensions/test_qwen4.py; fi'

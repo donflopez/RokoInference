@@ -14,9 +14,11 @@ target/release/roko-inference fetch image
 target/release/roko-inference fetch muse
 target/release/roko-inference fetch nemotron
 target/release/roko-inference fetch main
+target/release/roko-inference fetch qwen4
 target/release/roko-inference check
 scripts/test-vllm
 scripts/test-vllm --muse
+scripts/test-vllm --qwen4
 scripts/install
 systemctl --user enable --now roko-llm.service
 roko-llm status
@@ -47,6 +49,7 @@ The previous Node service uses the same port, key, control socket, model paths a
 | `muse` | `muse` | 131,072 | 1,048,576 | 2 / 8 GiB | 8 / 16 GiB |
 | `nemotron` | `nemotron` | 1,048,576 | 1,048,576 | 2 GiB | 12 GiB |
 | `main` | `qwen` | 131,072 | 262,144 | 2 / 6 GiB | 4 / 8 GiB |
+| `qwen4` | `qwen4` | 262,144 | 262,144 | 2 GiB | 8 GiB |
 
 The budgets separated by a slash apply to ordinary and full windows in that order. These are the on-demand budgets. In a warm pair, each model caps its host KV allocation at the ordinary amount to reserve RAM for both sets of weights. Input, tools, images and generated tokens share the context. RokoBot keeps its existing `/model` aliases. Clients choose the model in each request.
 
@@ -78,15 +81,25 @@ To test persistent reuse, add `--pause`. Once paused, run `roko-llm unload` in a
 
 One model runs on the GPU. A second can remain parked in host RAM. The scheduler permits two simultaneous streams and 32 waiting jobs. A stream holds its slot until completion or cancellation. Up to six same-model follow-ups can pass a waiting switch within 12 seconds. The 650 ms grace period after a response is skipped when the requested engine is already parked with a large enough window. A single body is limited to 64 MiB with a shared 256 MiB admission budget.
 
-The router asks the active vLLM tokenizer to count large requests and image inputs, including the chat template and tool definitions. It allows for the requested reply plus 4,096 tokens of headroom. A large image payload can fit in a small context. If counting is unavailable, the engine validates the prompt. A context error can trigger one retry with the full profile. The larger Muse and Qwen profiles move some weights through RAM and can decode more slowly. On GPU allocation failure the service can retry once before using a GPU-only fallback without the extra cache tiers. Low memory may evict a parked model. Idle parking defaults to 900 seconds. The disk cache has no time-based expiry.
+The router asks the active vLLM tokenizer to count large requests and image inputs, including the chat template and tool definitions. It allows for the requested reply plus 4,096 tokens of headroom. A large image payload can fit in a small context. If counting is unavailable, the engine validates the prompt. A context error can trigger one retry with the full profile. The larger Muse and Qwen profiles move some weights through RAM and can decode more slowly. On GPU allocation failure the service can retry once before using a smaller memory budget without the extra cache tiers. Low memory may evict a parked model. Idle parking defaults to 900 seconds. The disk cache has no time-based expiry.
 
-### Qwen on a 24 GiB GPU
+### Qwen 3.8 on a 24 GiB GPU
 
 The ordinary Qwen profile keeps the weights in VRAM and allows CUDA graphs. Its GPU KV budget is 2,688 MiB. The 262,144-token profile keeps 5 GiB of GPU KV and streams some weights over PCIe. The 65,536-token fallback runs with a smaller GPU KV budget and no external cache connector.
 
 Set `max_output_tokens = 16384` on the Qwen entry in the RokoBot server configuration. Keep `context_limit = 262144`. The reply limit covers one generation, including reasoning. Other clients may request a larger reply explicitly. At 16,384 reply tokens, up to 110,592 prompt tokens fit in the ordinary profile with the router's headroom. A longer prompt promotes Qwen automatically. The next request that fits switches back, which can take a cold load. Windows have distinct disk caches.
 
 On an idle service run `python3 -I tests/live.py --qwen-speed` for a short prompt, a roughly 41K-token prompt and a repeated prefix. It reports the loaded context, cached input tokens, time to first text including any model switch, total elapsed seconds and decode tokens per second. Each sample requests 128 tokens at temperature zero with thinking disabled. The test uses the local GPU and sends no conversation content.
+
+### Qwen4 on a 24 GiB GPU
+
+The `qwen4` profile serves the [W4A16 AutoRound checkpoint](https://huggingface.co/ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound) on demand. The download is about 42.3 GB. The FP8 n-gram table occupies about 19.1 GiB of RAM. Mapped input embeddings and vision weights free another 1.78 GiB of VRAM. The active experts, three-token MTP drafting and a 2,224 MiB NVFP4 KV cache run on the GPU. Text, images, tools, thinking and the answer share a single 262,144-token window.
+
+The model needs almost the entire GPU. The scheduler may release both sleeping engines before starting Qwen4. It restores the preferred pair after the quiet interval. Allow at least 34 GiB of available host RAM before launch. If the ordinary engine cannot start, the fallback uses a disk-backed n-gram table, omits drafting and the external prompt cache, and keeps the 262,144-token window. It reads rows from the checkpoint files and may benefit from the OS page cache. Prompt cache storage is independent.
+
+Use the RokoInference connection for discovery. For a short RokoBot selector with thinking controls, give the local model entry the name and ID `qwen4`, a context limit of 262144, a reply limit of 16384 and a maximum of two images. Set `chat_template_kwargs.enable_thinking` to false for off, or set `chat_template_kwargs.reasoning_effort` to `low`, `high` or `xhigh`. Keep the original `main` entry with ID `qwen` for Qwen 3.8.
+
+On an idle service, run `roko-llm load qwen4`, then `python3 -I tests/live.py --qwen-speed qwen4`. Use `python3 -I tests/live.py --qwen4-context` to retrieve a fresh random number from the middle of a synthetic prompt longer than 260,000 tokens.
 
 ### Keeping two engines warm
 
@@ -99,7 +112,7 @@ ROKO_WARM_FULL=1
 
 The names are profile keys. On startup the service loads Muse, parks its weights in RAM, starts Nemotron and switches back to Muse if resources permit. Incoming chats take priority between loads. Cold starts already in progress run to completion.
 
-The normal idle timer leaves this pair resident. Qwen starts only on request. When both engines are resident, the service preferentially retains the first profile in RAM, since Muse needs more free VRAM at startup. After 60 quiet seconds (or the configured positive idle timeout if shorter), the service restores the pair. `roko-llm unload` suspends this policy until the next load, chat or service restart. Use it to free VRAM for another application.
+The normal idle timer leaves this pair resident. Both Qwen models start on request. When both engines are resident, the service preferentially retains the first profile in RAM, since Muse needs more free VRAM at startup. After 60 quiet seconds (or the configured positive idle timeout if shorter), the service restores the pair. `roko-llm unload` suspends this policy until the next load, chat or service restart. Use it to free VRAM for another application.
 
 With `ROKO_WARM_FULL=1`, the pair targets 1,048,576 tokens for each engine. The first park of an expanded profile includes an extra wake and park to measure how much VRAM it needs after the one-time startup allocations disappear. For faster short-prompt decoding, omit the second setting to start Muse with 131,072 tokens.
 
@@ -141,7 +154,7 @@ scripts/test-vllm
 
 The system test uses temporary credentials, simulated downloads, synthetic requests and an isolated HTTP engine on Unix sockets. It exercises parking with a reduced memory budget when at least 6 GiB of RAM is available. The router benchmark sends 25 warmups and 100 measured requests per size over a persistent loopback connection. It measures end-to-end router and fixture latency, excluding model computation. The container tests use the pinned image offline and require no GPU. The optional Muse tests use the downloaded tokenizer.
 
-For live coding tests, load Muse at its full window and run `python3 -I tests/live.py --coding`. Each task gets a temporary directory, a fresh cache salt, low reasoning effort, temperature zero and a fixed seed. The harness sends streaming requests through the authenticated local router. It verifies the resulting text and JSON, compares Python syntax trees and checks SQL results on a restricted in-memory fixture. It accepts only the assigned file and tool operations. It runs no generated Python or shell code. For timing comparisons, use an otherwise idle service and check `busy_at_start` and `parked_at_start` in each result.
+For live coding tests, load a model and run `python3 -I tests/live.py --coding MODEL` using the API ID. Omitting the ID selects Muse. The 19 tasks exercise nine direct file operations and ten tasks through the nested `call_tool` interface. Each task gets a temporary directory, a fresh cache salt, low reasoning effort where supported, temperature zero and a fixed seed. The harness sends streaming requests through the authenticated local router. It verifies the resulting text and JSON, compares Python syntax trees and checks SQL results on a restricted in-memory fixture. It accepts only the assigned file and tool operations. It runs no generated Python or shell code. The harness checks for competing requests and model switches between tasks. Each result records the loaded window and any parked engine.
 
 On the development PC, the median of three runs gave the following p50 latencies against the same fixture. Real prompt prefill, model startup and decoding are separate costs.
 
@@ -151,7 +164,31 @@ On the development PC, the median of three runs gave the following p50 latencies
 | 64 KiB | 0.762 ms | 0.142 ms |
 | 512 KiB | 2.496 ms | 0.999 ms |
 
-### Qwen decoding on the RTX 4090
+### Coding on the RTX 4090
+
+One pass per model used the same 19 tasks on a 24 GiB GPU with 64 GiB of host RAM. Each run started with one engine loaded and no other traffic. Times include the tool round trips and exclude model loading. These small file edits and SQL reports test tool use and correctness. They do not measure large repository changes.
+
+| Model | Loaded window | Direct tools | Nested tools | Passed | Suite time | Median task |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Muse Glimmer 1.5 | 1,048,576 | 8/9 | 8/10 | 16/19 | 191.18 s | 8.23 s |
+| Qwen4 35B A3B | 262,144 | 9/9 | 6/10 | 15/19 | 11.68 s | 0.47 s |
+| Nemotron | 1,048,576 | 9/9 | 3/10 | 12/19 | 52.00 s | 1.54 s |
+| Qwen 3.8 | 131,072 | 9/9 | 2/10 | 11/19 | 116.65 s | 3.48 s |
+
+Qwen4 took 45.35 s to load cold. It missed the nested CLI edit and three SQL reports covering ranking, sequence gaps and retries. It retrieved a six-digit value from the middle of a 261,332-token prompt in 17.67 s. This checks that the window can be used. Long-context coding accuracy needs separate evaluation.
+
+### Qwen4 n-gram placement
+
+Both runs used three-token drafting, the same mapped embeddings and 256 output tokens per request. Short decode speed is the median of three samples. The long prompt and the cached repeat were each sampled once. The OS page cache was available to the NVMe run.
+
+| N-gram table | Short decode | Fresh 41,296-token prompt to first token | Fresh decode | Repeat to first token |
+| --- | ---: | ---: | ---: | ---: |
+| RAM | 286.84 tokens/s | 2.623 s | 302.22 tokens/s | 0.152 s |
+| NVMe | 288.27 tokens/s | 3.116 s | 269.67 tokens/s | 0.182 s |
+
+Both repeats reused 39,168 tokens. Short decode speeds were similar. RAM is the default because the longer prompt started faster. Forcing the low-memory fallback disabled drafting and the external prompt cache. It returned the correct result on a fresh 261,332-token retrieval test in 20.59 s and decoded a short 128-token stream at 146 tokens/s.
+
+### Qwen 3.8 decoding on the RTX 4090
 
 The table compares the same Qwen3.8-27B-INT4 checkpoint under two loaded profiles. Each row is a single 128-token synthetic stream per profile, measured at the engine socket with no other requests running. Total time includes prefill and generation. The 131,072-token engine took 28.11 seconds to load before these samples.
 

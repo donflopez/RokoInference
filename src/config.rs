@@ -28,6 +28,8 @@ pub struct Model {
     #[serde(default)]
     pub patch: bool,
     #[serde(default)]
+    pub map_qwen4_embeddings: bool,
+    #[serde(default)]
     pub prefer_fast: bool,
     pub gpu_min_mib: u64,
     pub checkpoint: Option<u64>,
@@ -57,7 +59,11 @@ impl Model {
     }
     pub fn window(&self, full: bool, sleep: bool) -> (&'static str, &Window) {
         if full || self.fast.is_none() {
-            return ("full", &self.full);
+            let fallback = self
+                .fallback
+                .as_ref()
+                .filter(|w| !sleep && w.context == self.full.context);
+            return ("full", fallback.unwrap_or(&self.full));
         }
         (
             "fast",
@@ -147,6 +153,7 @@ fn validate(profiles: &Profiles) -> Result<()> {
         if !simple(name)
             || !simple(&m.id)
             || !ids.insert(&m.id)
+            || (m.patch && m.map_qwen4_embeddings)
             || (m.prefer_fast && m.fast.as_ref().is_none_or(|w| w.context >= m.full.context))
             || m.args.iter().filter(|s| s.as_str() == "@window").count() != 1
             || m.args.iter().filter(|s| s.as_str() == "@id").count() != 1
@@ -271,6 +278,10 @@ impl Config {
                 include_bytes!("../vllm/draft-start.py").as_slice(),
             ),
             (
+                "qwen4-start.py",
+                include_bytes!("../vllm/qwen4-start.py").as_slice(),
+            ),
+            (
                 "roko_kv.py",
                 include_bytes!("../vllm/roko_kv.py").as_slice(),
             ),
@@ -332,7 +343,7 @@ mod tests {
                 .flat_map(|m| m.windows())
                 .map(|(_, w)| w.disk_gib)
                 .sum::<u64>(),
-            48
+            56
         );
         assert_eq!(models["muse"].window(false, false).1.context, 262144);
         assert_eq!(models["nemotron"].window(false, true).0, "full");
@@ -349,6 +360,19 @@ mod tests {
                 .any(|a| a == "--enforce-eager" || a.starts_with("--offload-"))
         );
         assert_eq!(qwen.window(false, false).1.context, 65536);
+        let qwen4 = &models["qwen4"];
+        assert_eq!(qwen4.id, "qwen4");
+        assert_ne!(qwen.weights, qwen4.weights);
+        assert_eq!(qwen4.full.context, 262144);
+        assert!(qwen4.map_qwen4_embeddings);
+        assert_eq!(qwen4.window(false, false).1.context, 262144);
+        let reduced = qwen4.flags(qwen4.window(true, false).1);
+        assert!(reduced.iter().any(|a| a == "--engram-config.disk_offload"));
+        assert!(!reduced.iter().any(|a| a == "--speculative-config"));
+        assert_eq!(qwen.window(true, false).1.context, 262144);
+        models.get_mut("qwen4").unwrap().patch = true;
+        assert!(validate(&models).is_err());
+        models.get_mut("qwen4").unwrap().patch = false;
         models.get_mut("main").unwrap().id = "nemotron".into();
         assert!(validate(&models).is_err());
     }

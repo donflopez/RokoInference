@@ -51,7 +51,23 @@ CASES = [
     ("wrap-cli", "package.json", '{"name":"sample","scripts":{"test":"node --test","start":"node server.js --message \\"hello world\\""},"private":true}',
      "Add scripts.ci to run npm test followed by npm run build only if tests pass, using &&. Leave all existing fields unchanged.",
      '{"name":"sample","scripts":{"test":"node --test","start":"node server.js --message \\"hello world\\"","ci":"npm test && npm run build"},"private":true}'),
+    ("wrap-billing", "billing.sql", "SELECT id, 0 AS balance FROM customers;",
+     "Report each customers(id) id and total paid cents minus refunds, sorted by id, including customers with no activity. payments(customer, cents) and refunds(customer, cents) are independent, with duplicate amounts allowed.", None),
+    ("wrap-ranking", "ranks.sql", "SELECT team, id FROM builds;",
+     "For builds(team, id, elapsed, ok), return team and id of the two fastest passing builds per team. Passing means ok=1. Break ties by smaller id. Order by team, elapsed, id.", None),
+    ("wrap-gaps", "gaps.sql", "SELECT device, seq FROM packets;",
+     "For packets(device, seq), return each gap between observed integer sequence numbers as device, first_missing, last_missing. Ignore duplicate packets. Sort by device then first_missing.", None),
+    ("wrap-retries", "retries.sql", "SELECT service, COUNT(*) FROM attempts GROUP BY service;",
+     "attempts(service, job, attempt, ok) records a job's attempts in increasing attempt number. Return service, number of jobs which failed at least once and passed on their last attempt, ordered by service. Include services with zero recoveries. Job IDs are unique only inside a service. ok is 0 or 1.", None),
 ]
+
+
+REPORTS = {
+    "billing.sql": [(1, 78), (2, -5), (3, 0), (4, 77)],
+    "ranks.sql": [("a", 4), ("a", 2), ("b", 1)],
+    "gaps.sql": [("a", 3, 4), ("a", 6, 6), ("b", 11, 15)],
+    "retries.sql": [("a", 2), ("b", 0), ("c", 1)],
+}
 
 
 def verify(path, expected):
@@ -70,14 +86,29 @@ def verify(path, expected):
                 INSERT INTO tasks VALUES (4,'open'),(5,'closed'),(1,'blocked'),(7,'blocked');
                 CREATE TABLE changes(id,version,state);
                 INSERT INTO changes VALUES (8,2,'open'),(8,1,'closed'),(4,1,'open'),(4,2,'closed'),(5,1,'open'),(5,2,'open');
+                CREATE TABLE customers(id);
+                INSERT INTO customers VALUES (2),(4),(1),(3);
+                CREATE TABLE payments(customer,cents);
+                INSERT INTO payments VALUES (1,50),(1,50),(4,77);
+                CREATE TABLE refunds(customer,cents);
+                INSERT INTO refunds VALUES (1,12),(2,5),(1,10);
+                CREATE TABLE builds(team,id,elapsed,ok);
+                INSERT INTO builds VALUES ('a',3,10,1),('a',5,9,0),('a',2,10,1),('a',4,9,1),('b',1,7,1),('c',6,6,0);
+                CREATE TABLE packets(device,seq);
+                INSERT INTO packets VALUES ('a',7),('b',10),('a',2),('a',5),('a',1),('b',16),('a',2),('c',2);
+                CREATE TABLE attempts(service,job,attempt,ok);
+                INSERT INTO attempts VALUES ('a',1,1,0),('a',1,2,0),('a',1,3,1),('a',2,1,1),('a',3,1,0),('a',3,2,1),
+                    ('b',1,1,0),('b',1,2,1),('b',1,3,0),('b',2,1,1),('c',2,1,0),('c',2,2,1);
                 PRAGMA query_only=ON;
             """)
             allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
             db.set_authorizer(lambda op, a, b, db, src: sqlite3.SQLITE_OK if op in allowed and
-                              (op != sqlite3.SQLITE_FUNCTION or b in ("count", "max", "row_number", "rank")) else sqlite3.SQLITE_DENY)
+                              (op != sqlite3.SQLITE_FUNCTION or b in ("count", "max", "min", "sum", "total", "coalesce", "ifnull", "row_number", "rank", "dense_rank", "lag", "lead")) else sqlite3.SQLITE_DENY)
             db.set_progress_handler(lambda: 1, 5000)
             db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
             answer = db.execute(text).fetchmany(10)
+            if path.name in REPORTS:
+                return answer == REPORTS[path.name]
             if path.name == "latest.sql":
                 return answer == [(5, "open"), (8, "open")]
             return sorted(answer) == [('a', 2), ('c', 1)] if path.name == "totals.sql" else answer == [(7,), (4,), (1,)]
@@ -86,21 +117,24 @@ def verify(path, expected):
     return text == expected
 
 
-def chat(messages, tools, salt, stream):
-    body = dict(model="muse", messages=messages, tools=tools, stream=True, stream_options=dict(include_usage=True),
-                chat_template_kwargs=dict(reasoning_effort="low"), temperature=0, seed=457, max_tokens=512, cache_salt=salt)
-    calls, usage, content = {}, {}, ""
+def chat(messages, tools, salt, stream, model):
+    body = dict(model=model, messages=messages, tools=tools, stream=True, stream_options=dict(include_usage=True),
+                chat_template_kwargs=dict(reasoning_effort="low"), temperature=0, seed=457, max_tokens=1536, cache_salt=salt)
+    calls, usage, content, reasoning = {}, {}, "", ""
     for event in stream(body):
         usage = event.get("usage") or usage
         for choice in event.get("choices", []):
             delta = choice.get("delta") or {}
             content += delta.get("content") or ""
+            reasoning += delta.get("reasoning") or delta.get("reasoning_content") or ""
             for part in delta.get("tool_calls") or []:
                 call = calls.setdefault(part["index"], dict(type="function", id="", function=dict(name="", arguments="")))
                 call["id"] = part.get("id") or call["id"]
                 for field in ("name", "arguments"):
                     call["function"][field] += (part.get("function") or {}).get(field) or ""
     messages.append(dict(role="assistant", content=content or None, tool_calls=list(calls.values())))
+    if reasoning:
+        messages[-1]["reasoning"] = reasoning
     return list(calls.values()), usage["completion_tokens"]
 
 
@@ -132,7 +166,7 @@ def apply(path, fn, wrapped):
     return "invalid tool"
 
 
-def run(case, folder, stream):
+def run(case, folder, stream, model):
     label, filename, source, task, expected = case
     path = folder / filename
     wrapped = label.startswith("wrap-")
@@ -148,13 +182,16 @@ def run(case, folder, stream):
     total = 0
     start = time.monotonic()
     for _ in range(3 if source else 2):
-        calls, tokens = chat(messages, tools, salt, stream)
+        calls, tokens = chat(messages, tools, salt, stream, model)
         total += tokens
         if not calls:
             outcomes.append("no call")
             break
         for call in calls:
-            result = apply(path, call["function"], wrapped)
+            try:
+                result = apply(path, call["function"], wrapped)
+            except (ValueError, TypeError, KeyError):
+                result = "invalid arguments"
             outcomes.append(result)
             message = path.read_text() if result == "read" else result
             messages.append(dict(role="tool", tool_call_id=call["id"], content=message))
@@ -167,18 +204,24 @@ def run(case, folder, stream):
     return dict(task=label, passed=passed, calls=outcomes, tokens=total, seconds=round(time.monotonic()-start, 3))
 
 
-def benchmark(stream, control):
+def benchmark(stream, control, model):
     results = []
+    first = control()
+    profile = first["model"]
+    window = first["context"]
     for case in CASES:
         state = control()
-        if state["model"] != "muse" or state["context"] != 1048576:
-            raise RuntimeError("Load Muse full before benchmarking")
+        if (state["profiles"][state["model"]]["id"] != model or state["context"] != window
+                or state["busy"] or state["queued"]):
+            raise RuntimeError("Load the chosen model on an idle service first")
         with tempfile.TemporaryDirectory() as folder:
-            row = run(case, Path(folder), stream)
-        row["busy_at_start"] = state["busy"]
-        row["parked_at_start"] = state["parked"]
+            row = run(case, Path(folder), stream, model)
+        after = control()
+        if after["model"] != profile or after["context"] != window or after["busy"] or after["queued"]:
+            raise RuntimeError("Another request interrupted the benchmark")
+        row.update(model=model, context=window, parked=state["parked"])
         print(json.dumps(row), flush=True)
         results.append(row)
-    print(json.dumps(dict(passed=sum(r["passed"] for r in results), cases=len(results),
-                          seconds=round(sum(r["seconds"] for r in results), 3),
+    print(json.dumps(dict(model=model, context=window, passed=sum(r["passed"] for r in results), cases=len(results),
+                          seconds=round(sum(r["seconds"] for r in results), 3), tokens=sum(r["tokens"] for r in results),
                           median=statistics.median(r["seconds"] for r in results))))
