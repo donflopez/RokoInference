@@ -46,7 +46,7 @@ The previous Node service uses the same port, key, control socket, model paths a
 
 | CLI profile | API model ID | Ordinary context | Maximum context | Host KV budget | Disk limit |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `muse` | `muse` | 131,072 | 1,048,576 | 2 / 8 GiB | 8 / 16 GiB |
+| `muse` | `muse` | 262,144 | 1,048,576 | 2 / 8 GiB | 8 / 16 GiB |
 | `nemotron` | `nemotron` | 1,048,576 | 1,048,576 | 2 GiB | 12 GiB |
 | `main` | `qwen` | 131,072 | 262,144 | 2 / 6 GiB | 4 / 8 GiB |
 | `qwen4` | `qwen4` | 262,144 | 262,144 | 2 GiB | 8 GiB |
@@ -83,6 +83,14 @@ One model runs on the GPU. A second can remain parked in host RAM. The scheduler
 
 The router asks the active vLLM tokenizer to count large requests and image inputs, including the chat template and tool definitions. It allows for the requested reply plus 4,096 tokens of headroom. A large image payload can fit in a small context. If counting is unavailable, the engine validates the prompt. A context error can trigger one retry with the full profile. The larger Muse and Qwen profiles move some weights through RAM and can decode more slowly. On GPU allocation failure the service can retry once before using a smaller memory budget without the extra cache tiers. Low memory may evict a parked model. Idle parking defaults to 900 seconds. The disk cache has no time-based expiry.
 
+### Muse Glimmer on a 24 GiB GPU
+
+For faster generation, use `ROKO_WARM_FULL=0` with a warm pair or load Muse on demand. The ordinary profile keeps the text decoder and draft model on the GPU, uses CUDA graphs and reserves 1,968 MiB for the KV cache. vLLM maps the vision encoder, adapter and projection from host RAM. Image prompts can incur additional transfer time. The 1,048,576-token profile moves weights through RAM and uses eager execution. Both use the same DFlash assistant, tool parser and chat template.
+
+In RokoBot, keep `context_limit = 1048576` and set `max_output_tokens = 32768` on the Muse entry. This is a per-reply allowance including reasoning. With 4,096 tokens of headroom the ordinary window can fit 225,280 input tokens, including tools and images. Larger inputs or output budgets select the full window. Each change of window can require a cold load and a fresh prefill. The next request that fits returns to the ordinary window. Setting `ROKO_WARM_FULL=1` keeps the configured pair on full windows when memory permits.
+
+Use `python3 -I tests/live.py --speed muse` on an idle engine to time short, fresh 41K and repeated 41K prompts. It requests 128 tokens at temperature zero with low reasoning effort. Use `python3 -I tests/live.py --coding muse` for the scored tasks.
+
 ### Qwen 3.8 on a 24 GiB GPU
 
 The ordinary Qwen profile keeps the weights in VRAM and allows CUDA graphs. Its GPU KV budget is 2,688 MiB. The 262,144-token profile keeps 5 GiB of GPU KV and streams some weights over PCIe. The 65,536-token fallback runs with a smaller GPU KV budget and no external cache connector.
@@ -115,7 +123,7 @@ The first profile loads first and has priority for remaining in RAM during other
 
 Nemotron and Qwen 3.8 start on request. A request for a third model can evict one or both engines. The scheduler attempts to restore the preferred pair after 60 quiet seconds or the configured positive idle timeout if shorter. A request for Muse before that interval can start its full window when memory is available. Chats take priority between loads. Cold starts already in progress run to completion.
 
-To keep Muse and Nemotron warm instead, use `ROKO_WARM_MODELS=muse,nemotron`. Both target 1,048,576 tokens with `ROKO_WARM_FULL=1`. Both Qwen models then start on demand. Without `ROKO_WARM_FULL`, Muse starts with 131,072 tokens for faster short requests. `roko-llm unload` suspends automatic warmup until the next load, chat or service restart.
+To keep Muse and Nemotron warm instead, use `ROKO_WARM_MODELS=muse,nemotron`. Both target 1,048,576 tokens with `ROKO_WARM_FULL=1`. Both Qwen models then start on demand. With `ROKO_WARM_FULL=0`, Muse targets 262,144 tokens in either pair and expands on demand. `roko-llm unload` suspends automatic warmup until the next load, chat or service restart.
 
 The bundled warm profiles reserve 2 GiB of RAM each for prompt caching by default. On a 64 GiB host, set `ROKO_WARM_KV_GIB=1` to free another 2 GiB for the weight backups and other applications. This caps only the two warm engines' host buffers. GPU cache sizes, disk budgets and context limits stay unchanged. Long repeated prefixes may need more disk reads or prefill.
 
@@ -178,6 +186,20 @@ One pass per model used the same 19 tasks on a 24 GiB GPU with 64 GiB of host RA
 
 Qwen4 took 45.35 s to load cold. It missed the nested CLI edit and three SQL reports covering ranking, sequence gaps and retries. It retrieved a six-digit value from the middle of a 261,332-token prompt in 17.67 s. This checks that the window can be used. Long-context coding accuracy needs separate evaluation.
 
+### Muse Glimmer decoding on the RTX 4090
+
+Each row uses the same synthetic Python coding prompt and 128 generated tokens per window with `tests/live.py --speed muse`. Both runs used the authenticated local router, 1 GiB of host KV and no competing requests. The 1M run kept Muse on its full window. The 256K run kept Nemotron parked. Each timing is one sample after model startup.
+
+| Prompt | 1M decode | 256K decode | Time to first token | Total time |
+| --- | ---: | ---: | ---: | ---: |
+| 275 tokens | 12.80 tokens/s | 170.08 tokens/s | 0.982 → 0.133 s | 10.91 → 0.88 s |
+| 41,425 tokens, fresh | 8.27 tokens/s | 72.63 tokens/s | 23.007 → 16.835 s | 38.36 → 18.59 s |
+| 41,425 tokens, 41,216 cached | 7.93 tokens/s | 69.38 tokens/s | 1.355 → 0.246 s | 17.36 → 2.08 s |
+
+The 256K profile finished the same 19 coding tasks in 23.65 s with a median of 0.88 s. It passed 8/9 direct and 9/10 nested tasks, missing the build number and the SQL sequence gaps. The earlier 1M run above took 191.18 s. One run per window gives limited evidence about accuracy.
+
+The warm pair took 72 s to start. One round trip measured 1.65 s to Nemotron and 1.62 s back to Muse. A separate round trip with fresh prompts gave first tokens in 1.71 s and 1.84 s respectively. The image probe identified a solid red image. With Qwen4 as the partner, the same machine could load both 256K windows but evicted Muse on returning to Qwen4.
+
 ### Qwen4 n-gram placement
 
 Both runs used three-token drafting, the same mapped embeddings and 256 output tokens per request. Short decode speed is the median of three samples. The long prompt and the cached repeat were each sampled once. The OS page cache was available to the NVMe run.
@@ -203,7 +225,7 @@ A second run through the authenticated router measured 53.60, 45.66 and 45.65 to
 
 ### Live switching on the RTX 4090
 
-Both profiles reported 1,048,576 tokens. A restart took about 66 seconds to get both engines ready, including the first weight backups. Four round trips per measurement with `python3 -I tests/live.py --switches 4` produced the following results. Each chat used a fresh salt and verified a different six-digit answer.
+In this earlier run Muse and Nemotron both reported 1,048,576 tokens. A restart took about 66 seconds to get both engines ready, including the first weight backups. Four round trips per measurement with `python3 -I tests/live.py --switches 4` produced the following results. Each chat used a fresh salt and verified a different six-digit answer.
 
 | Destination | Median switch | Median time to first token including switch | First-token range | Prompt tokens |
 | --- | ---: | ---: | ---: | ---: |

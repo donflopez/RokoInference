@@ -53,17 +53,17 @@ pub struct Window {
 }
 impl Window {
     pub fn first_sleep_gib(&self, gpu_mib: u64) -> u64 {
-        let kv_gib = self
+        let kv_mib = self
             .args
             .windows(2)
             .find(|args| args[0] == "--kv-cache-memory-bytes")
             .and_then(|args| args[1].parse::<u64>().ok())
             .unwrap_or(0)
-            >> 30;
+            >> 20;
         gpu_mib
+            .saturating_sub(kv_mib)
             .div_ceil(1024)
             .saturating_add(1)
-            .saturating_sub(kv_gib)
             .max(6)
     }
 }
@@ -212,7 +212,17 @@ impl Config {
         };
         validate(&profiles)?;
         let warm = warm_pair(&env::var("ROKO_WARM_MODELS").unwrap_or_default(), &profiles)?;
+        let warm_full = match number("ROKO_WARM_FULL", 0)? {
+            0 => false,
+            1 => true,
+            _ => return Err("ROKO_WARM_FULL must be 0 or 1".into()),
+        };
         if let Some(pair) = &warm {
+            if warm_full {
+                for name in pair {
+                    profiles.get_mut(name).unwrap().prefer_fast = false;
+                }
+            }
             reserve_pair_memory(&mut profiles, pair, number("ROKO_WARM_KV_GIB", 512)?)?;
         }
         let port = number("ROKO_LLM_PORT", 18001)?.try_into()?;
@@ -227,11 +237,7 @@ impl Config {
             kv: path("ROKO_KV_ROOT", base.join(".cache/roko-vllm-kv")),
             profiles,
             warm,
-            warm_full: match number("ROKO_WARM_FULL", 0)? {
-                0 => false,
-                1 => true,
-                _ => return Err("ROKO_WARM_FULL must be 0 or 1".into()),
-            },
+            warm_full,
             port,
             idle: Duration::from_secs(number("ROKO_LLM_IDLE_SECONDS", 900)?.min(31536000)),
             image: serde_json::from_str(include_str!("../vllm/engine.json"))?,
@@ -368,7 +374,27 @@ mod tests {
                 .sum::<u64>(),
             56
         );
-        assert_eq!(models["muse"].window(false, false).1.context, 262144);
+        let muse = &models["muse"];
+        assert!(muse.prefer_fast);
+        assert_eq!(muse.full.context, 1048576);
+        assert_eq!(muse.window(false, false).1.context, 262144);
+        let ordinary = muse.window(false, true).1;
+        assert_eq!(ordinary.context, 262144);
+        assert!(
+            muse.flags(ordinary)
+                .iter()
+                .all(|a| a != "--enforce-eager" && !a.starts_with("--offload-"))
+        );
+        let mapped = ordinary
+            .args
+            .split(|arg| arg == "--cpu-offload-params")
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            mapped,
+            ["vision_encoder", "vision_adapter", "vision_projection"]
+        );
+        assert!(!muse.full.args.iter().any(|a| a == "--cpu-offload-params"));
         assert_eq!(models["nemotron"].window(false, true).0, "full");
         let qwen = &models["main"];
         assert_eq!(qwen.id, "qwen");
@@ -453,7 +479,11 @@ mod tests {
         assert!(has(window, "--speculative-config"));
         let muse = &profiles["muse"];
         assert!(muse.gpu_min_mib <= 21938);
-        assert_eq!(muse.full.first_sleep_gib(muse.gpu_min_mib), 16);
+        assert_eq!(muse.full.first_sleep_gib(muse.gpu_min_mib), 15);
+        assert_eq!(
+            muse.window(false, true).1.first_sleep_gib(muse.gpu_min_mib),
+            21
+        );
         assert_eq!(muse.full.first_sleep_gib(1024), 6);
         assert_eq!(profiles["muse"].full.context, 1048576);
         assert_eq!(profiles["nemotron"].full.ram_gib, 2);

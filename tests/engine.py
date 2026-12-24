@@ -144,11 +144,15 @@ class Handler(BaseHTTPRequestHandler):
             if b"image_url" in body:
                 assert b"data:image/png;base64," in body and json.loads(body)["tools"]
                 (root / "counted_image").touch()
-            return self.reply({"count": 170000 if b"promote" in body else 261300 if b"Sky Harbor" in body else 3000})
+            if b"at-budget" in body:
+                return self.reply({"count": 225280})
+            if b"promote" in body:
+                return self.reply({"count": 300000 if model == "muse" else 170000})
+            return self.reply({"count": 261300 if b"Sky Harbor" in body else 3000})
         assert self.path == "/v1/chat/completions"
         assert running.exists()
         assert self.headers.get("Authorization") is None
-        if b"overflow" in body and limit <= 131072:
+        if b"overflow" in body and limit <= (262144 if model == "muse" else 131072):
             return self.reply({"error": "maximum context length"}, 400)
         if b"malformed" in body:
             return self.reply({"error": "invalid tool"}, 400)
@@ -165,7 +169,9 @@ class Handler(BaseHTTPRequestHandler):
             data = b"data: " + json.dumps(event).encode() + b"\n\n"
         elif b"The following is padding." in body:
             value = json.loads(body)
-            assert model in ("qwen", "qwen4") and value["min_tokens"] == value["max_tokens"] == 128
+            assert model in ("muse", "qwen", "qwen4") and value["min_tokens"] == value["max_tokens"] == 128
+            if model == "muse":
+                assert value["chat_template_kwargs"] == {"reasoning_effort": "low"}
             count = value["messages"][0]["content"].count(" blue")
             event = {"choices": [{"delta": {"content": "x"}}]}
             usage = {"usage": {"prompt_tokens": count, "completion_tokens": 128}}

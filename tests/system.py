@@ -173,12 +173,12 @@ def test(f):
     assert not (f.root / "starts").exists()
     (f.root / "oom").touch()
     f.send(body("hello"))
-    assert f.ctl()["context"] == 131072
-    assert (f.root / "starts").read_text().splitlines() == ["muse 131072 True"] * 2
+    assert f.ctl()["context"] == 262144
+    assert (f.root / "starts").read_text().splitlines() == ["muse 262144 True"] * 2
     f.send(body("malformed"), 400)
-    f.send(body("small" * 27000))
-    assert f.ctl()["context"] == 131072
-    f.send(body("promote" * 21000))
+    f.send(body("small" * 53000))
+    assert f.ctl()["context"] == 262144
+    f.send(body("promote" * 44000))
     assert f.ctl()["context"] == 1048576
     f.ctl("unload")
     f.send(body("overflow"))
@@ -258,7 +258,7 @@ def warm_test(f):
         return (f.root / "starts").read_text().splitlines()
 
     eventually(pair)
-    assert starts() == ["muse 131072 True", "nemotron 1048576 True"]
+    assert starts() == ["muse 262144 True", "nemotron 1048576 True"]
     assert f.ctl()["parkedContext"] == 1048576
     bench = subprocess.run([sys.executable, "-I", str(repo / "tests/live.py"), "--switches", "1"],
                            env=f.env, check=True, capture_output=True, text=True, timeout=12)
@@ -268,29 +268,44 @@ def warm_test(f):
         f.send(body("hot", "muse"))
     time.sleep(1.4)
     assert pair() and len(starts()) == 2
-    f.send(body("promote" * 21000))
+    boundary = json.loads(body("at-budget " * 27000))
+    boundary["max_tokens"] = 32768
+    f.send(json.dumps(boundary).encode())
+    assert f.ctl()["context"] == 262144 and pair()
+    boundary["max_tokens"] += 1
+    f.send(json.dumps(boundary).encode())
+    assert f.ctl()["context"] == 1048576 and pair()
+    f.send(body("promote" * 44000))
     assert f.ctl()["context"] == 1048576 and pair()
     f.send(body("hot", "nemotron"))
-    f.send(body("hot", "muse"))
-    assert len(starts()) == 3 and f.ctl()["context"] == 1048576
+    request = json.loads(body("short again"))
+    request["max_tokens"] = 32768
+    f.send(json.dumps(request).encode())
+    assert len(starts()) == 4 and f.ctl()["context"] == 262144 and pair()
+    bench = subprocess.run([sys.executable, "-I", str(repo / "tests/live.py"), "--speed", "muse"],
+                           env=f.env, check=True, capture_output=True, text=True, timeout=12)
+    results = [json.loads(line) for line in bench.stdout.splitlines()]
+    assert [row["prompt"] for row in results] == [100, 41250, 41250]
+    assert all(row["model"] == "muse" and row["tokens"] == 128 and row["context"] == 262144 for row in results)
+    print("PASS Muse returns to GPU decoding and keeps its warm partner")
     f.send(body("temporary", "qwen"))
     assert f.ctl()["model"] == "main" and f.ctl()["parked"] == "muse"
-    assert len(starts()) == 4
+    assert len(starts()) == 5
     eventually(pair)
-    assert len(starts()) == 5 and starts()[-1].startswith("nemotron ")
+    assert len(starts()) == 6 and starts()[-1].startswith("nemotron ")
     f.ctl("unload")
     time.sleep(1.4)
     assert not f.ctl()["warmingEnabled"] and not f.ctl()["model"]
     f.ctl("clear-cache")
     f.send(body("after manual unload"))
     eventually(pair)
-    assert len(starts()) == 7 and f.ctl()["warmingEnabled"]
+    assert len(starts()) == 8 and f.ctl()["warmingEnabled"]
     f.ctl("unload")
     (f.root / "fail_warmup").touch()
     f.ctl("load/muse")
-    eventually(lambda: len(starts()) == 9 and f.ctl()["ready"])
+    eventually(lambda: len(starts()) == 10 and f.ctl()["ready"])
     time.sleep(1.2)
-    assert len(starts()) == 9 and f.ctl()["model"] == "muse"
+    assert len(starts()) == 10 and f.ctl()["model"] == "muse"
     f.send(body("still ready"))
     print("PASS benchmark checks and recovery of the active model after failed warmup")
     print("PASS automatic warm pair, no idle eviction, hot swaps, context expansion, Qwen on demand and manual unload")
@@ -383,6 +398,7 @@ if __name__ == "__main__":
                 fixture.start()
                 eventually(lambda: fixture.ctl()["ready"] and fixture.ctl()["parked"] == "nemotron")
                 for name in ("nemotron", "muse"):
+                    fixture.send(body("small", name))
                     state = fixture.ctl("load/" + name)
                     assert state["warmFull"] and state["context"] == state["parkedContext"] == 1048576
                 assert len((fixture.root / "starts").read_text().splitlines()) == 2
